@@ -47,7 +47,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -113,7 +113,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -173,7 +173,11 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           umask 077
-          : "${ANDROID_KEYSTORE_BASE64:?Missing release keystore}"
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "::warning::Secret keystore Android belum diset; APK release tidak ditandatangani dan tidak disertakan ke GitHub Release. Build desktop Windows tidak terpengaruh."
+            cp src-tauri/gen/android/app/build/outputs/apk/universal/release/*-unsigned.apk "$RUNNER_TEMP/account-manager-release-unsigned.apk"
+            exit 0
+          fi
           keystore="$RUNNER_TEMP/android-release.keystore"
           trap 'rm -f "$keystore"' EXIT
           printf %s "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
@@ -183,7 +187,14 @@ jobs:
             --out "$RUNNER_TEMP/account-manager-release.apk" \
             src-tauri/gen/android/app/build/outputs/apk/universal/release/*-unsigned.apk
       - name: Verify APK signature
-        run: '"$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify "$RUNNER_TEMP"/account-manager-*.apk'
+        run: |
+          shopt -s nullglob
+          signed_apks=("$RUNNER_TEMP"/account-manager-debug.apk "$RUNNER_TEMP"/account-manager-release.apk)
+          if [ "${#signed_apks[@]}" -eq 0 ]; then
+            echo "Tidak ada APK bertanda tangan untuk diverifikasi (keystore belum diset)."
+            exit 0
+          fi
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify "${signed_apks[@]}"
       - uses: actions/upload-artifact@v7
         with:
           name: android-universal-${{ env.APK_VARIANT }}
@@ -201,7 +212,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -228,7 +239,9 @@ jobs:
   publish:
     name: Publish Release
     needs: [desktop, android, ios]
-    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true && inputs.android_variant == 'release')
+    # Kegagalan Android (mis. signing) atau iOS tidak boleh menghalangi
+    # publikasi installer desktop; aset yang tidak tersedia dilewati di bawah.
+    if: always() && needs.desktop.result == 'success' && (github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true && inputs.android_variant == 'release'))
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -246,10 +259,12 @@ jobs:
           name: windows-x64-nsis
           path: ${{ runner.temp }}/artifacts/windows
       - uses: actions/download-artifact@v7
+        continue-on-error: true
         with:
           name: android-universal-release
           path: ${{ runner.temp }}/artifacts/android
       - uses: actions/download-artifact@v7
+        continue-on-error: true
         with:
           name: ios-unsigned-ipa
           path: ${{ runner.temp }}/artifacts/ios
@@ -264,16 +279,26 @@ jobs:
           android_apk=$(find "$RUNNER_TEMP/artifacts/android" -name '*-release.apk' -type f | head -n 1)
           ios_ipa=$(find "$RUNNER_TEMP/artifacts/ios" -name '*.ipa' -type f | head -n 1)
 
-          if [ -z "$mac_tar" ] || [ -z "$mac_dmg" ] || [ -z "$win_exe" ] || [ -z "$android_apk" ] || [ -z "$ios_ipa" ]; then
-            echo "Missing required build artifact(s)" >&2
+          if [ -z "$mac_tar" ] || [ -z "$mac_dmg" ] || [ -z "$win_exe" ]; then
+            echo "Missing required desktop build artifact(s)" >&2
             exit 1
+          fi
+          if [ -z "$android_apk" ]; then
+            echo "::warning::APK Android bertanda tangan tidak tersedia; dilewati dari Release."
+          fi
+          if [ -z "$ios_ipa" ]; then
+            echo "::warning::IPA iOS tidak tersedia; dilewati dari Release."
           fi
 
           cp "$mac_tar" "$pub_dir/account-manager-macos-universal.app.tar.gz"
           cp "$mac_dmg" "$pub_dir/account-manager-macos-universal.dmg"
           cp "$win_exe" "$pub_dir/account-manager-windows-x64-setup.exe"
-          cp "$android_apk" "$pub_dir/account-manager-android-universal-release.apk"
-          cp "$ios_ipa" "$pub_dir/account-manager-ios-unsigned.ipa"
+          if [ -n "$android_apk" ]; then
+            cp "$android_apk" "$pub_dir/account-manager-android-universal-release.apk"
+          fi
+          if [ -n "$ios_ipa" ]; then
+            cp "$ios_ipa" "$pub_dir/account-manager-ios-unsigned.ipa"
+          fi
 
           cfg_version=$(jq -r '.version' src-tauri/tauri.conf.json)
           if [ "${{ github.ref_type }}" = "tag" ]; then
@@ -288,10 +313,18 @@ jobs:
           mac_size=$(stat -c%s "$pub_dir/account-manager-macos-universal.app.tar.gz")
           win_sha=$(sha256sum "$pub_dir/account-manager-windows-x64-setup.exe" | awk '{print $1}')
           win_size=$(stat -c%s "$pub_dir/account-manager-windows-x64-setup.exe")
-          apk_sha=$(sha256sum "$pub_dir/account-manager-android-universal-release.apk" | awk '{print $1}')
-          apk_size=$(stat -c%s "$pub_dir/account-manager-android-universal-release.apk")
-          ipa_sha=$(sha256sum "$pub_dir/account-manager-ios-unsigned.ipa" | awk '{print $1}')
-          ipa_size=$(stat -c%s "$pub_dir/account-manager-ios-unsigned.ipa")
+          apk_sha=""
+          apk_size=0
+          if [ -n "$android_apk" ]; then
+            apk_sha=$(sha256sum "$pub_dir/account-manager-android-universal-release.apk" | awk '{print $1}')
+            apk_size=$(stat -c%s "$pub_dir/account-manager-android-universal-release.apk")
+          fi
+          ipa_sha=""
+          ipa_size=0
+          if [ -n "$ios_ipa" ]; then
+            ipa_sha=$(sha256sum "$pub_dir/account-manager-ios-unsigned.ipa" | awk '{print $1}')
+            ipa_size=$(stat -c%s "$pub_dir/account-manager-ios-unsigned.ipa")
+          fi
 
           base_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}"
           pub_date=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -325,32 +358,38 @@ jobs:
               notes: $notes,
               pub_date: $pub_date,
               release_page_url: $release_page_url,
-              platforms: {
-                macos: {
-                  url: $mac_url,
-                  sha256: $mac_sha,
-                  filename: "account-manager-macos-universal.app.tar.gz",
-                  size: $mac_size
-                },
-                windows: {
-                  url: $win_url,
-                  sha256: $win_sha,
-                  filename: "account-manager-windows-x64-setup.exe",
-                  size: $win_size
-                },
-                android: {
-                  url: $apk_url,
-                  sha256: $apk_sha,
-                  filename: "account-manager-android-universal-release.apk",
-                  size: $apk_size
-                },
-                ios: {
-                  url: $ipa_url,
-                  sha256: $ipa_sha,
-                  filename: "account-manager-ios-unsigned.ipa",
-                  size: $ipa_size
+              platforms: (
+                {
+                  macos: {
+                    url: $mac_url,
+                    sha256: $mac_sha,
+                    filename: "account-manager-macos-universal.app.tar.gz",
+                    size: $mac_size
+                  },
+                  windows: {
+                    url: $win_url,
+                    sha256: $win_sha,
+                    filename: "account-manager-windows-x64-setup.exe",
+                    size: $win_size
+                  }
                 }
-              }
+                + (if $apk_sha == "" then {} else {
+                    android: {
+                      url: $apk_url,
+                      sha256: $apk_sha,
+                      filename: "account-manager-android-universal-release.apk",
+                      size: $apk_size
+                    }
+                  } end)
+                + (if $ipa_sha == "" then {} else {
+                    ios: {
+                      url: $ipa_url,
+                      sha256: $ipa_sha,
+                      filename: "account-manager-ios-unsigned.ipa",
+                      size: $ipa_size
+                    }
+                  } end)
+              )
             }' > "$pub_dir/latest.json"
 
           echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
@@ -364,10 +403,14 @@ jobs:
             "$pub_dir/account-manager-macos-universal.app.tar.gz"
             "$pub_dir/account-manager-macos-universal.dmg"
             "$pub_dir/account-manager-windows-x64-setup.exe"
-            "$pub_dir/account-manager-android-universal-release.apk"
-            "$pub_dir/account-manager-ios-unsigned.ipa"
             "$pub_dir/latest.json"
           )
+          if [ -f "$pub_dir/account-manager-android-universal-release.apk" ]; then
+            files+=("$pub_dir/account-manager-android-universal-release.apk")
+          fi
+          if [ -f "$pub_dir/account-manager-ios-unsigned.ipa" ]; then
+            files+=("$pub_dir/account-manager-ios-unsigned.ipa")
+          fi
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
             gh release edit "$RELEASE_TAG" --title "叠号 $RELEASE_TAG" --notes-file "$pub_dir/release-notes.txt"
