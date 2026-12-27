@@ -1,6 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tHtml } from "./i18n";
+import {
+  UNGROUPED_SECTION_ID,
+  assignAccountToGroup,
+  createAccountGroup,
+  deleteAccountGroup,
+  groupIdForAccount,
+  isSectionCollapsed,
+  loadAccountGrouping,
+  moveAccountGroup,
+  renameAccountGroup,
+  saveAccountGrouping,
+  toggleSectionCollapsed,
+} from "./grouping";
 import "./styles.css";
 import type {
   AccountKey,
@@ -1593,6 +1606,210 @@ function toggleDesktopCollapsedGroup(groupKey: string): void {
   saveStringSetStorage(DESKTOP_COLLAPSED_GROUPS_KEY, desktopCollapsedGroups);
 }
 
+// --- Pengelompokan akun di sidebar (data hanya di localStorage) ---
+// Semua label baru di fitur ini sengaja ditulis langsung dalam Bahasa
+// Indonesia agar tidak berubah mengikuti bahasa antarmuka yang dipilih.
+const accountGrouping = loadAccountGrouping();
+
+type AccountGroupingMenu =
+  | { kind: "section"; sectionId: string; x: number; y: number }
+  | { kind: "account"; providerId: string; uuid: string; x: number; y: number }
+  | {
+      kind: "input";
+      action: "create" | "create-and-move" | "rename";
+      groupId?: string;
+      providerId?: string;
+      uuid?: string;
+      value: string;
+      error: string;
+      x: number;
+      y: number;
+    }
+  | { kind: "confirm-delete"; groupId: string; x: number; y: number };
+
+let accountGroupingMenu: AccountGroupingMenu | null = null;
+
+function persistAccountGrouping(): void {
+  saveAccountGrouping(accountGrouping);
+}
+
+type GroupableAccountEntry = {
+  providerId: string;
+  uuid: string;
+  pinned: boolean;
+  html: string;
+};
+
+/**
+ * Render kartu akun dalam section grup yang bisa dibuka-tutup, dengan section
+ * "Belum dikelompokkan" paling bawah. Saat pencarian/filter provider aktif
+ * (filtering=true), grup tanpa hasil disembunyikan sementara dan grup yang
+ * cocok dibuka sementara tanpa mengubah status ciut tersimpan.
+ */
+function renderAccountGroupSections(
+  state: ManagerSnapshot,
+  entries: GroupableAccountEntry[],
+  filtering: boolean
+): string {
+  const enabledProviderIds = new Set(
+    state.providers.filter((p) => p.enabled).map((p) => p.id)
+  );
+  const totals = new Map<string, number>();
+  for (const acc of state.accounts) {
+    if (!enabledProviderIds.has(acc.providerId)) continue;
+    const sectionId =
+      groupIdForAccount(accountGrouping, acc.providerId, acc.uuid) ??
+      UNGROUPED_SECTION_ID;
+    totals.set(sectionId, (totals.get(sectionId) ?? 0) + 1);
+  }
+
+  const visibleBySection = new Map<string, GroupableAccountEntry[]>();
+  for (const entry of entries) {
+    const sectionId =
+      groupIdForAccount(accountGrouping, entry.providerId, entry.uuid) ??
+      UNGROUPED_SECTION_ID;
+    const list = visibleBySection.get(sectionId);
+    if (list) list.push(entry);
+    else visibleBySection.set(sectionId, [entry]);
+  }
+
+  const sections: Array<{ id: string; name: string }> = [
+    ...accountGrouping.groups.map((g) => ({ id: g.id, name: g.name })),
+    { id: UNGROUPED_SECTION_ID, name: "Belum dikelompokkan" },
+  ];
+
+  return sections
+    .map((section) => {
+      const total = totals.get(section.id) ?? 0;
+      const visible = visibleBySection.get(section.id) ?? [];
+      if (section.id === UNGROUPED_SECTION_ID && total === 0) return "";
+      if (filtering && visible.length === 0) return "";
+
+      const collapsed = filtering
+        ? false
+        : isSectionCollapsed(accountGrouping, section.id);
+      const countText =
+        filtering && visible.length !== total
+          ? `${visible.length} dari ${total} akun`
+          : `${total} akun`;
+
+      const pinnedEntries = visible.filter((e) => e.pinned);
+      const regularEntries = visible.filter((e) => !e.pinned);
+      const bodyHtml = collapsed
+        ? ""
+        : `<div class="wx-account-group-body">
+            ${pinnedEntries.map((e) => e.html).join("")}
+            ${
+              pinnedEntries.length > 0 && regularEntries.length > 0
+                ? `<div class="wx-account-group-divider" aria-hidden="true"></div>`
+                : ""
+            }
+            ${regularEntries.map((e) => e.html).join("")}
+            ${
+              visible.length === 0
+                ? `<div class="wx-account-group-empty">Belum ada akun di grup ini</div>`
+                : ""
+            }
+          </div>`;
+
+      return `
+        <div class="wx-account-group" data-account-group-section="${escapeHtml(section.id)}">
+          <div class="wx-account-group-head">
+            <button class="wx-account-group-toggle" data-account-group-toggle="${escapeHtml(section.id)}" type="button" aria-expanded="${!collapsed}" ${filtering ? `disabled title="Grup dibuka sementara selama pencarian atau filter aktif"` : ""}>
+              <span class="wx-account-group-chevron" aria-hidden="true">${collapsed ? "▸" : "▾"}</span>
+              <span class="wx-account-group-name">${escapeHtml(section.name)}</span>
+              <span class="wx-account-group-count">${escapeHtml(countText)}</span>
+            </button>
+            <button class="wx-account-group-menu-btn" data-account-group-section-menu="${escapeHtml(section.id)}" type="button" title="Menu grup" aria-label="Menu grup ${escapeHtml(section.name)}" aria-haspopup="menu">⋯</button>
+          </div>
+          ${bodyHtml}
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderAccountGroupingMenu(): string {
+  const menu = accountGroupingMenu;
+  if (!menu) return "";
+  const left = Math.max(8, Math.min(menu.x, window.innerWidth - 256));
+  const top = Math.max(8, Math.min(menu.y, window.innerHeight - 340));
+  const style = `left:${left}px;top:${top}px`;
+
+  let inner = "";
+  if (menu.kind === "section") {
+    if (menu.sectionId === UNGROUPED_SECTION_ID) {
+      inner = `
+        <button class="wx-account-grouping-item" data-account-grouping-action="add-group" type="button">Tambah grup baru</button>
+      `;
+    } else {
+      const index = accountGrouping.groups.findIndex((g) => g.id === menu.sectionId);
+      inner = `
+        <button class="wx-account-grouping-item" data-account-grouping-action="add-group" type="button">Tambah grup baru</button>
+        <button class="wx-account-grouping-item" data-account-grouping-action="rename-group" data-group-id="${escapeHtml(menu.sectionId)}" type="button">Ganti nama grup</button>
+        <button class="wx-account-grouping-item" data-account-grouping-action="move-group-up" data-group-id="${escapeHtml(menu.sectionId)}" type="button" ${index <= 0 ? "disabled" : ""}>Pindah ke atas</button>
+        <button class="wx-account-grouping-item" data-account-grouping-action="move-group-down" data-group-id="${escapeHtml(menu.sectionId)}" type="button" ${index < 0 || index >= accountGrouping.groups.length - 1 ? "disabled" : ""}>Pindah ke bawah</button>
+        <div class="wx-account-grouping-divider" aria-hidden="true"></div>
+        <button class="wx-account-grouping-item is-danger" data-account-grouping-action="delete-group" data-group-id="${escapeHtml(menu.sectionId)}" type="button">Hapus grup</button>
+      `;
+    }
+  } else if (menu.kind === "account") {
+    const currentGroupId = groupIdForAccount(
+      accountGrouping,
+      menu.providerId,
+      menu.uuid
+    );
+    const groupItems =
+      accountGrouping.groups.length === 0
+        ? `<div class="wx-account-grouping-hint">Belum ada grup</div>`
+        : accountGrouping.groups
+            .map((g) => {
+              const current = g.id === currentGroupId;
+              return `<button class="wx-account-grouping-item wx-account-grouping-subitem" data-account-grouping-action="move-account" data-group-id="${escapeHtml(g.id)}" type="button" ${current ? "disabled" : ""}>${current ? "✓ " : ""}${escapeHtml(g.name)}</button>`;
+            })
+            .join("");
+    inner = `
+      <div class="wx-account-grouping-heading">Pindah ke grup</div>
+      ${groupItems}
+      <div class="wx-account-grouping-divider" aria-hidden="true"></div>
+      <button class="wx-account-grouping-item" data-account-grouping-action="create-and-move" type="button">Buat grup baru &amp; pindahkan</button>
+      <button class="wx-account-grouping-item" data-account-grouping-action="unassign-account" type="button" ${currentGroupId ? "" : "disabled"}>Lepas dari grup</button>
+    `;
+  } else if (menu.kind === "input") {
+    const heading =
+      menu.action === "rename"
+        ? "Ganti nama grup"
+        : menu.action === "create-and-move"
+          ? "Buat grup baru & pindahkan"
+          : "Tambah grup baru";
+    inner = `
+      <div class="wx-account-grouping-heading">${heading}</div>
+      <label class="wx-account-grouping-label" for="account-grouping-name-input">Nama grup</label>
+      <input id="account-grouping-name-input" class="wx-account-grouping-input" type="text" maxlength="60" placeholder="Mis. Kerja, Pribadi, Cadangan" value="${escapeHtml(menu.value)}" autocomplete="off" />
+      ${menu.error ? `<div class="wx-account-grouping-error">${escapeHtml(menu.error)}</div>` : ""}
+      <div class="wx-account-grouping-actions">
+        <button class="wx-account-grouping-btn" data-account-grouping-action="cancel" type="button">Batal</button>
+        <button class="wx-account-grouping-btn is-primary" data-account-grouping-action="submit-input" type="button">Simpan</button>
+      </div>
+    `;
+  } else {
+    const group = accountGrouping.groups.find((g) => g.id === menu.groupId);
+    inner = `
+      <div class="wx-account-grouping-heading">Hapus grup “${escapeHtml(group?.name ?? "")}”?</div>
+      <div class="wx-account-grouping-hint">Akun di dalamnya tidak dihapus dan akan kembali ke Belum dikelompokkan.</div>
+      <div class="wx-account-grouping-actions">
+        <button class="wx-account-grouping-btn" data-account-grouping-action="cancel" type="button">Batal</button>
+        <button class="wx-account-grouping-btn is-danger" data-account-grouping-action="confirm-delete" data-group-id="${escapeHtml(menu.groupId)}" type="button">Hapus grup</button>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="wx-account-grouping-backdrop" data-account-grouping-backdrop="1"></div>
+    <div class="wx-account-grouping-menu" role="menu" style="${style}">${inner}</div>
+  `;
+}
+
 type AccountPresenceState = "online" | "low" | "limited" | "offline" | "unknown";
 
 function resolveAccountPresence(
@@ -2216,6 +2433,9 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
 
   type ChatEntry = {
     id: string;
+    kind: "group" | "account" | "ext";
+    providerId?: string;
+    uuid?: string;
     pinned: boolean;
     active: boolean;
     orderRank: number;
@@ -2254,6 +2474,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
 
     entries.push({
       id,
+      kind: "group",
       pinned,
       active,
       orderRank: 0,
@@ -2326,12 +2547,15 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
 
     entries.push({
       id,
+      kind: "account",
+      providerId: acc.providerId,
+      uuid: acc.uuid,
       pinned,
       active,
       orderRank: 1,
       timeMs,
       html: `
-        <div class="wx-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}">
+        <div class="wx-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" data-account-group-card="1">
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
             ${(() => {
               const av = resolveAccountAvatarUrl(acc);
@@ -2349,6 +2573,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
             <div class="wx-chat-sub">
               <span class="wx-chat-preview ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(preview)}</span>
               <button class="wx-pin-btn ${pinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? t("取消置顶") : t("置顶会话")}" type="button">${pinned ? t("已置顶") : t("置顶")}</button>
+              <button class="wx-account-card-menu-btn" data-account-group-card-menu="1" data-provider-id="${escapeHtml(acc.providerId)}" data-account-uuid="${escapeHtml(acc.uuid)}" title="Menu akun" aria-label="Menu akun" aria-haspopup="menu" type="button">⋯</button>
             </div>
             ${renderSidebarQuotaStrip(acc, sidebarQuota)}
           </div>
@@ -2386,6 +2611,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
 
     entries.push({
       id,
+      kind: "ext",
       pinned,
       active,
       orderRank: 2,
@@ -2449,7 +2675,34 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       `
       : "";
 
-  if (entries.length === 0 && searchHits.length === 0) {
+  const groupingFiltering = q.length > 0 || effectiveFilter !== "all";
+  const showAccountGroups =
+    effectiveFilter === "all" || providerMap.has(effectiveFilter);
+  const accountEntries: GroupableAccountEntry[] = entries
+    .filter((e) => e.kind === "account" && e.providerId && e.uuid)
+    .map((e) => ({
+      providerId: e.providerId!,
+      uuid: e.uuid!,
+      pinned: e.pinned,
+      html: e.html,
+    }));
+  const beforeAccountHtml = entries
+    .filter((e) => e.kind === "group")
+    .map((e) => e.html)
+    .join("");
+  const afterAccountHtml = entries
+    .filter((e) => e.kind === "ext")
+    .map((e) => e.html)
+    .join("");
+  const accountGroupsHtml = showAccountGroups
+    ? renderAccountGroupSections(state, accountEntries, groupingFiltering)
+    : "";
+
+  if (
+    entries.length === 0 &&
+    searchHits.length === 0 &&
+    !(showAccountGroups && !groupingFiltering && accountGrouping.groups.length > 0)
+  ) {
     if (effectiveFilter !== "all") {
       const filterProv = providerMap.get(effectiveFilter);
       return `
@@ -2473,7 +2726,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     `;
   }
 
-  return `<div class="wx-chat-list">${entries.map((e) => e.html).join("")}${hitsHtml}</div>`;
+  return `<div class="wx-chat-list">${beforeAccountHtml}${accountGroupsHtml}${afterAccountHtml}${hitsHtml}</div>${renderAccountGroupingMenu()}`;
 }
 
 function renderDesktopContactsTab(
@@ -6265,6 +6518,10 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
   type ImEntry = {
     sortMs: number;
     rank: number;
+    kind: "group" | "account" | "ext";
+    providerId?: string;
+    uuid?: string;
+    pinned: boolean;
     html: string;
   };
   const entries: ImEntry[] = [];
@@ -6308,6 +6565,8 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     entries.push({
       sortMs: lastMsg?.createdAtMs ?? g.createdAtMs,
       rank: lastMsg ? 0 : 1,
+      kind: "group",
+      pinned: desktopPinnedIds.has(`group:${g.id}`),
       html: `
         <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""}" data-select-group-id="${escapeHtml(g.id)}">
           <div class="wx-chat-avatar wx-group-avatar-wrap">
@@ -6381,8 +6640,12 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     entries.push({
       sortMs: lastMsg?.createdAtMs ?? acc.createdAtMs,
       rank: lastMsg ? 0 : 2,
+      kind: "account",
+      providerId: acc.providerId,
+      uuid: acc.uuid,
+      pinned: desktopPinnedIds.has(`acc:${acc.providerId}:${acc.uuid}`),
       html: `
-        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}">
+        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" data-account-group-card="1">
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
             ${(() => {
               const av = resolveAccountAvatarUrl(acc);
@@ -6399,6 +6662,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
             </div>
             <div class="wx-chat-sub">
               <span class="wx-chat-preview ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(preview)}</span>
+              <button class="wx-account-card-menu-btn" data-account-group-card-menu="1" data-provider-id="${escapeHtml(acc.providerId)}" data-account-uuid="${escapeHtml(acc.uuid)}" title="Menu akun" aria-label="Menu akun" aria-haspopup="menu" type="button">⋯</button>
             </div>
             ${renderSidebarQuotaStrip(acc, sidebarQuota)}
           </div>
@@ -6433,6 +6697,8 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     entries.push({
       sortMs: lastMsg?.createdAtMs ?? ext.createdAtMs,
       rank: lastMsg ? 0 : 3,
+      kind: "ext",
+      pinned: desktopPinnedIds.has(`ext:${ext.id}`),
       html: `
         <div class="wx-chat-row wx-mob-chat-row" data-mobile-ext-chat-id="${escapeHtml(ext.id)}">
           <div class="wx-chat-avatar wx-ext-avatar">
@@ -6491,8 +6757,35 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       `
       : "";
 
+  const groupingFiltering = q.length > 0 || effectiveFilter !== "all";
+  const showAccountGroups =
+    effectiveFilter === "all" || providerMap.has(effectiveFilter);
+  const accountEntries: GroupableAccountEntry[] = entries
+    .filter((e) => e.kind === "account" && e.providerId && e.uuid)
+    .sort((a, b) => Number(b.pinned) - Number(a.pinned))
+    .map((e) => ({
+      providerId: e.providerId!,
+      uuid: e.uuid!,
+      pinned: e.pinned,
+      html: e.html,
+    }));
+  const beforeAccountHtml = entries
+    .filter((e) => e.kind === "group")
+    .map((e) => e.html)
+    .join("");
+  const afterAccountHtml = entries
+    .filter((e) => e.kind === "ext")
+    .map((e) => e.html)
+    .join("");
+  const accountGroupsHtml = showAccountGroups
+    ? renderAccountGroupSections(state, accountEntries, groupingFiltering)
+    : "";
+  const listHtml = `${beforeAccountHtml}${accountGroupsHtml}${afterAccountHtml}${mobHitsHtml}`;
+
   const bodyHtml =
-    entries.length === 0 && mobSearchHits.length === 0
+    entries.length === 0 &&
+    mobSearchHits.length === 0 &&
+    !(showAccountGroups && !groupingFiltering && accountGrouping.groups.length > 0)
       ? effectiveFilter !== "all"
         ? (() => {
             const filterProv = providerMap.get(effectiveFilter);
@@ -6519,7 +6812,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           </div>
         </div>
       `
-      : `<div class="im-chat-list wx-mob-chat-list">${entries.map((e) => e.html).join("")}${mobHitsHtml}</div>`;
+      : `<div class="im-chat-list wx-mob-chat-list">${listHtml}</div>${renderAccountGroupingMenu()}`;
 
   return `
     <div class="mobile-im-header wx-mob-header">
@@ -9345,11 +9638,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   const mobileMsgSearchInput = document.querySelector<HTMLInputElement>("#mobile-messages-search");
   mobileMsgSearchInput?.addEventListener("input", () => {
     mobileMessagesQuery = mobileMsgSearchInput.value;
+    accountGroupingMenu = null;
     rerenderPreservingScroll();
   });
 
   document.querySelector("#mobile-messages-search-clear")?.addEventListener("click", () => {
     mobileMessagesQuery = "";
+    accountGroupingMenu = null;
     rerenderPreservingScroll();
   });
 
@@ -9385,6 +9680,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const next = btn.dataset.desktopTab as DesktopTab | undefined;
       if (!next || desktopTab === next) return;
       desktopTab = next;
+      accountGroupingMenu = null;
       desktopQuickMenuOpen = false;
       rerenderPreservingScroll();
     });
@@ -9398,6 +9694,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const bar = btn.closest<HTMLElement>(".wx-chat-filter-bar");
       if (bar) lastChatFilterBarScrollLeft = bar.scrollLeft;
       setChatPlatformFilter(next);
+      accountGroupingMenu = null;
       scrollOffsets["desktop:chats"] = 0;
       scrollOffsets["mobile:messages"] = 0;
       render();
@@ -9408,11 +9705,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   const desktopSearchInput = document.querySelector<HTMLInputElement>("#desktop-search-input");
   desktopSearchInput?.addEventListener("input", () => {
     desktopSearchQuery = desktopSearchInput.value;
+    accountGroupingMenu = null;
     rerenderPreservingScroll();
   });
 
   document.querySelector("#desktop-search-clear")?.addEventListener("click", () => {
     desktopSearchQuery = "";
+    accountGroupingMenu = null;
     rerenderPreservingScroll();
   });
 
@@ -9489,6 +9788,210 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       rerenderPreservingScroll();
     });
   });
+
+  // --- Pengelompokan akun: section, menu grup, dan menu kartu akun ---
+  document.querySelectorAll<HTMLElement>("[data-account-group-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sectionId = btn.dataset.accountGroupToggle;
+      if (!sectionId) return;
+      toggleSectionCollapsed(accountGrouping, sectionId);
+      persistAccountGrouping();
+      rerenderPreservingScroll();
+    });
+  });
+
+  document
+    .querySelectorAll<HTMLElement>("[data-account-group-section-menu]")
+    .forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const sectionId = btn.dataset.accountGroupSectionMenu;
+        if (!sectionId) return;
+        const rect = btn.getBoundingClientRect();
+        accountGroupingMenu = {
+          kind: "section",
+          sectionId,
+          x: rect.right - 220,
+          y: rect.bottom + 4,
+        };
+        rerenderPreservingScroll();
+      });
+    });
+
+  const openAccountGroupingMenu = (
+    providerId: string,
+    uuid: string,
+    x: number,
+    y: number
+  ): void => {
+    accountGroupingMenu = { kind: "account", providerId, uuid, x, y };
+    rerenderPreservingScroll();
+  };
+
+  document
+    .querySelectorAll<HTMLElement>("[data-account-group-card-menu]")
+    .forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const providerId = btn.dataset.providerId;
+        const uuid = btn.dataset.accountUuid;
+        if (!providerId || !uuid) return;
+        const rect = btn.getBoundingClientRect();
+        openAccountGroupingMenu(providerId, uuid, rect.right - 220, rect.bottom + 4);
+      });
+    });
+
+  document.querySelectorAll<HTMLElement>("[data-account-group-card]").forEach((row) => {
+    row.addEventListener("contextmenu", (ev) => {
+      const providerId = row.dataset.providerId;
+      const uuid = row.dataset.switchUuid;
+      if (!providerId || !uuid) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      openAccountGroupingMenu(providerId, uuid, ev.clientX, ev.clientY);
+    });
+  });
+
+  document
+    .querySelector("[data-account-grouping-backdrop]")
+    ?.addEventListener("click", () => {
+      accountGroupingMenu = null;
+      rerenderPreservingScroll();
+    });
+
+  const groupingNameInput = document.querySelector<HTMLInputElement>(
+    "#account-grouping-name-input"
+  );
+  if (groupingNameInput && accountGroupingMenu?.kind === "input") {
+    groupingNameInput.focus();
+    groupingNameInput.select();
+    groupingNameInput.addEventListener("input", () => {
+      if (accountGroupingMenu?.kind === "input") {
+        accountGroupingMenu.value = groupingNameInput.value;
+      }
+    });
+    groupingNameInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        document
+          .querySelector<HTMLElement>(
+            '[data-account-grouping-action="submit-input"]'
+          )
+          ?.click();
+      } else if (ev.key === "Escape") {
+        accountGroupingMenu = null;
+        rerenderPreservingScroll();
+      }
+    });
+  }
+
+  document
+    .querySelectorAll<HTMLElement>("[data-account-grouping-action]")
+    .forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const menu = accountGroupingMenu;
+        const action = btn.dataset.accountGroupingAction;
+        if (!menu || !action) return;
+        const groupId = btn.dataset.groupId;
+
+        if (action === "cancel") {
+          accountGroupingMenu = null;
+        } else if (action === "add-group") {
+          accountGroupingMenu = {
+            kind: "input",
+            action: "create",
+            value: "",
+            error: "",
+            x: menu.x,
+            y: menu.y,
+          };
+        } else if (action === "rename-group" && groupId) {
+          const group = accountGrouping.groups.find((g) => g.id === groupId);
+          accountGroupingMenu = {
+            kind: "input",
+            action: "rename",
+            groupId,
+            value: group?.name ?? "",
+            error: "",
+            x: menu.x,
+            y: menu.y,
+          };
+        } else if (
+          (action === "move-group-up" || action === "move-group-down") &&
+          groupId
+        ) {
+          moveAccountGroup(
+            accountGrouping,
+            groupId,
+            action === "move-group-up" ? -1 : 1
+          );
+          persistAccountGrouping();
+          accountGroupingMenu = null;
+        } else if (action === "delete-group" && groupId) {
+          accountGroupingMenu = {
+            kind: "confirm-delete",
+            groupId,
+            x: menu.x,
+            y: menu.y,
+          };
+        } else if (action === "confirm-delete" && groupId) {
+          deleteAccountGroup(accountGrouping, groupId);
+          persistAccountGrouping();
+          accountGroupingMenu = null;
+        } else if (action === "move-account" && groupId && menu.kind === "account") {
+          assignAccountToGroup(accountGrouping, menu.providerId, menu.uuid, groupId);
+          persistAccountGrouping();
+          accountGroupingMenu = null;
+        } else if (action === "create-and-move" && menu.kind === "account") {
+          accountGroupingMenu = {
+            kind: "input",
+            action: "create-and-move",
+            providerId: menu.providerId,
+            uuid: menu.uuid,
+            value: "",
+            error: "",
+            x: menu.x,
+            y: menu.y,
+          };
+        } else if (action === "unassign-account" && menu.kind === "account") {
+          assignAccountToGroup(accountGrouping, menu.providerId, menu.uuid, null);
+          persistAccountGrouping();
+          accountGroupingMenu = null;
+        } else if (action === "submit-input" && menu.kind === "input") {
+          const value =
+            document.querySelector<HTMLInputElement>(
+              "#account-grouping-name-input"
+            )?.value ?? menu.value;
+          const result =
+            menu.action === "rename" && menu.groupId
+              ? renameAccountGroup(accountGrouping, menu.groupId, value)
+              : createAccountGroup(accountGrouping, value);
+          if (!result.ok) {
+            menu.value = value;
+            menu.error = result.error;
+          } else {
+            if (
+              menu.action === "create-and-move" &&
+              menu.providerId &&
+              menu.uuid
+            ) {
+              assignAccountToGroup(
+                accountGrouping,
+                menu.providerId,
+                menu.uuid,
+                result.group.id
+              );
+            }
+            persistAccountGrouping();
+            accountGroupingMenu = null;
+          }
+        } else {
+          return;
+        }
+        rerenderPreservingScroll();
+      });
+    });
 
   document.querySelectorAll<HTMLElement>("[data-desktop-ext-id]").forEach((row) => {
     row.addEventListener("click", async () => {

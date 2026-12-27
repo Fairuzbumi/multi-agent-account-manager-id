@@ -1,0 +1,83 @@
+name: Build installer Windows
+
+# Workflow mandiri khusus desktop Windows: terpisah dari Android/iOS dan
+# tidak memerlukan secret keystore/signing Android apa pun.
+# Jalankan manual dari tab Actions -> "Build installer Windows" -> "Run workflow".
+on:
+  workflow_dispatch:
+    inputs:
+      create_draft_release:
+        description: Buat GitHub Release draft berisi installer (.exe dan .msi)
+        type: boolean
+        default: true
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    name: Windows x64 (NSIS .exe + MSI)
+    runs-on: windows-latest
+    timeout-minutes: 70
+    permissions:
+      # Diperlukan hanya untuk membuat draft Release bila opsi di atas aktif.
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+
+      - name: Install dependensi frontend (sesuai package-lock.json)
+        run: npm ci
+
+      - name: Ambil binary sidecar sing-box
+        run: node scripts/fetch-sing-box.mjs --targets x86_64-pc-windows-msvc
+
+      # --bundles nsis,msi menimpa bundle.targets di tauri.conf.json untuk
+      # build ini saja, jadi .msi tetap dihasilkan tanpa mengubah src-tauri/.
+      # Bila create_draft_release aktif, installer diunggah ke draft Release
+      # (releaseDraft: true) agar bisa dicek dulu sebelum dipublikasikan.
+      - name: Build installer Windows
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: ./
+          tagName: ${{ inputs.create_draft_release && 'windows-v__VERSION__' || '' }}
+          releaseName: ${{ inputs.create_draft_release && 'Windows v__VERSION__' || '' }}
+          releaseBody: |
+            Installer Windows (x64) hasil build manual dari tab Actions.
+            Draft ini dibuat otomatis agar installer bisa dicek dulu sebelum dipublikasikan.
+            - File `-setup.exe`: installer NSIS
+            - File `.msi`: installer MSI
+          releaseDraft: true
+          prerelease: false
+          uploadUpdaterJson: false
+          args: --target x86_64-pc-windows-msvc --bundles nsis,msi --config src-tauri/tauri.desktop.conf.json --ci
+
+      - name: Unggah installer ke Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64-installers
+          path: |
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+          if-no-files-found: error

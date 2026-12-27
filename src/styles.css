@@ -7638,6 +7638,241 @@ body,
   color: #07c160;
 }
 
+/* Pengelompokan akun di sidebar */
+.wx-account-group-head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 8px 6px 4px 10px;
+}
+
+.wx-account-group-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  color: var(--wx-text-sub);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 0;
+  cursor: pointer;
+  text-align: left;
+}
+
+.wx-account-group-toggle:disabled {
+  cursor: default;
+  opacity: 0.85;
+}
+
+.wx-account-group-chevron {
+  flex-shrink: 0;
+  color: var(--wx-text-muted);
+  font-size: 10px;
+  width: 12px;
+  text-align: center;
+}
+
+.wx-account-group-name {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wx-account-group-count {
+  flex-shrink: 0;
+  color: var(--wx-text-muted);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.wx-account-group-menu-btn,
+.wx-account-card-menu-btn {
+  border: none;
+  background: transparent;
+  color: var(--wx-text-sub);
+  border-radius: 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.wx-account-group-menu-btn {
+  width: 24px;
+  height: 22px;
+  font-size: 15px;
+}
+
+.wx-account-group-menu-btn:hover,
+.wx-account-card-menu-btn:hover {
+  background: var(--wx-list-hover);
+  color: var(--wx-text);
+}
+
+.wx-account-card-menu-btn {
+  display: none;
+  font-size: 13px;
+  padding: 1px 6px;
+  background: var(--wx-card-bg);
+}
+
+.wx-chat-row:hover .wx-account-card-menu-btn {
+  display: inline-flex;
+}
+
+@media (hover: none) {
+  .wx-account-card-menu-btn {
+    display: inline-flex;
+  }
+}
+
+.wx-account-group-divider {
+  height: 1px;
+  margin: 2px 14px;
+  background: var(--wx-border);
+}
+
+.wx-account-group-empty {
+  padding: 4px 14px 8px 28px;
+  color: var(--wx-text-muted);
+  font-size: 11.5px;
+}
+
+.wx-account-grouping-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+}
+
+.wx-account-grouping-menu {
+  position: fixed;
+  z-index: 1201;
+  width: 232px;
+  max-height: min(70vh, 480px);
+  overflow-y: auto;
+  background: var(--wx-card-bg);
+  color: var(--wx-text);
+  border: 1px solid var(--wx-border);
+  border-radius: 10px;
+  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.22);
+  padding: 6px;
+}
+
+.wx-account-grouping-heading {
+  padding: 6px 8px 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--wx-text-sub);
+}
+
+.wx-account-grouping-hint {
+  padding: 4px 8px 8px;
+  font-size: 12px;
+  color: var(--wx-text-muted);
+  line-height: 1.45;
+}
+
+.wx-account-grouping-item {
+  display: block;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--wx-text);
+  font-size: 13px;
+  text-align: left;
+  padding: 7px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wx-account-grouping-item:hover:not(:disabled) {
+  background: var(--wx-list-hover);
+}
+
+.wx-account-grouping-item:disabled {
+  color: var(--wx-text-muted);
+  cursor: default;
+}
+
+.wx-account-grouping-item.is-danger {
+  color: #e5484d;
+}
+
+.wx-account-grouping-subitem {
+  padding-left: 18px;
+}
+
+.wx-account-grouping-divider {
+  height: 1px;
+  margin: 5px 4px;
+  background: var(--wx-border);
+}
+
+.wx-account-grouping-label {
+  display: block;
+  padding: 2px 8px 4px;
+  font-size: 12px;
+  color: var(--wx-text-sub);
+}
+
+.wx-account-grouping-input {
+  width: calc(100% - 16px);
+  margin: 0 8px;
+  box-sizing: border-box;
+  border: 1px solid var(--wx-border);
+  border-radius: 6px;
+  background: var(--wx-input-bg);
+  color: var(--wx-text);
+  font-size: 13px;
+  padding: 7px 8px;
+  outline: none;
+}
+
+.wx-account-grouping-input:focus {
+  border-color: var(--wx-accent);
+}
+
+.wx-account-grouping-error {
+  padding: 6px 8px 0;
+  font-size: 12px;
+  color: #e5484d;
+}
+
+.wx-account-grouping-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 8px 4px;
+}
+
+.wx-account-grouping-btn {
+  border: 1px solid var(--wx-border);
+  background: transparent;
+  color: var(--wx-text);
+  border-radius: 6px;
+  font-size: 12.5px;
+  padding: 5px 12px;
+  cursor: pointer;
+}
+
+.wx-account-grouping-btn.is-primary {
+  background: var(--wx-accent);
+  border-color: var(--wx-accent);
+  color: #ffffff;
+}
+
+.wx-account-grouping-btn.is-danger {
+  background: #e5484d;
+  border-color: #e5484d;
+  color: #ffffff;
+}
+
 .wx-contacts-toolbar {
   display: flex;
   flex-wrap: wrap;
