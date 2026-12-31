@@ -103,6 +103,7 @@ const INSTALLER_JS: &str = r#"(() => {
   const STYLE_ID = '__maam_chat_theme';
   const ATTR = 'data-maam-chat-bg';
   const HIDE_ATTR = 'data-maam-chat-hide';
+  const BUBBLE_ATTR = 'data-maam-chat-bubble';
   const FALLBACK_CLASS = '__maam-chat-theme-fallback';
 
   if (!window.__maamChatThemeInstalled) {
@@ -110,7 +111,6 @@ const INSTALLER_JS: &str = r#"(() => {
     let cfg = null;
     let observer = null;
     let scanTimer = null;
-    let rafPending = false;
 
     const isMuseHost = () => {
       const host = (location.hostname || '').toLowerCase();
@@ -143,7 +143,7 @@ const INSTALLER_JS: &str = r#"(() => {
         (document.head || document.documentElement).appendChild(st);
       }
       const bg = wallpaperCss();
-      st.textContent =
+      const css =
         'html { background-color: rgb(' + cfg.panel + ') !important; }' +
         'html, body { background-image: ' + bg + ' !important;' +
         ' background-size: cover !important; background-repeat: no-repeat !important;' +
@@ -153,7 +153,18 @@ const INSTALLER_JS: &str = r#"(() => {
         '[' + ATTR + '="1"] { background: transparent !important;' +
         ' background-color: transparent !important; background-image: none !important;' +
         ' box-shadow: none !important; }' +
-        '[' + HIDE_ATTR + '="1"] { opacity: 0 !important; }';
+        '[' + HIDE_ATTR + '="1"] { opacity: 0 !important; }' +
+        // Bubble pesan dipaksa kaca bertema: setelah tab ditutup/dibuka lagi
+        // Muse kadang merender bubble transparan di atas wallpaper sinkron,
+        // teks jadi langsung menempel di gambar dan susah dibaca.
+        '[' + BUBBLE_ATTR + '="1"] { background: rgba(' + cfg.panel + ', 0.62) !important;' +
+        ' background-image: none !important;' +
+        ' -webkit-backdrop-filter: blur(14px) saturate(1.2) !important;' +
+        ' backdrop-filter: blur(14px) saturate(1.2) !important;' +
+        ' box-shadow: inset 0 0 0 1px rgba(255,255,255,0.09), 0 4px 24px rgba(0,0,0,0.25) !important; }';
+      // Jangan tulis ulang CSS yang sama: itu memicu MutationObserver
+      // dan scan tanpa henti.
+      if (st.textContent !== css) st.textContent = css;
     };
 
     const clearOverrides = () => {
@@ -162,6 +173,7 @@ const INSTALLER_JS: &str = r#"(() => {
       document.documentElement.classList.remove(FALLBACK_CLASS);
       document.querySelectorAll('[' + ATTR + ']').forEach((el) => el.removeAttribute(ATTR));
       document.querySelectorAll('[' + HIDE_ATTR + ']').forEach((el) => el.removeAttribute(HIDE_ATTR));
+      document.querySelectorAll('[' + BUBBLE_ATTR + ']').forEach((el) => el.removeAttribute(BUBBLE_ATTR));
     };
 
     const isOpaqueBg = (cs) => {
@@ -183,16 +195,65 @@ const INSTALLER_JS: &str = r#"(() => {
       return false;
     };
 
+    // Bubble pesan: kotak membulat berisi teks, lebar sebagian layar.
+    // Sengaja konservatif: dialog, composer, pop-up opsi (ada tombol),
+    // header/nav/footer, dan elemen interaktif tidak pernah ditandai.
+    const isBubbleLike = (el, rect, cs, vw, vh) => {
+      if (rect.width < 64 || rect.width > vw * 0.88) return false;
+      if (rect.height < 28 || rect.height > vh * 0.75) return false;
+      if (rect.top < 40) return false;
+      const radius = parseFloat(cs.borderTopLeftRadius || '0');
+      if (!Number.isFinite(radius) || radius < 10) return false;
+      const pad = parseFloat(cs.paddingTop || '0');
+      if (!Number.isFinite(pad) || pad < 4) return false;
+      if (el.closest('header, nav, footer, aside, form, [role="dialog"], [aria-modal="true"],' +
+        ' [role="menu"], [role="listbox"], [role="navigation"], [role="banner"]')) return false;
+      if (el.querySelector('button, a, input, textarea, select, [contenteditable="true"],' +
+        ' [role="button"], [role="option"], [role="menuitem"]')) return false;
+      const text = (el.innerText || el.textContent || '').trim();
+      return text.length >= 2;
+    };
+
     const scanBackdrops = () => {
-      rafPending = false;
       if (!cfg || !isMuseHost() || !document.body) return;
       ensureStyle();
       const vw = window.innerWidth || 1000;
       const vh = window.innerHeight || 700;
+
+      // 1) Kumpulkan bubble dulu (yang paling dalam menang), supaya scan
+      // backdrop tidak pernah menelanjangi elemen berisi teks pesan.
+      const bubbleCandidates = [];
+      const bubbleEls = document.querySelectorAll('div, section, article, li');
+      for (let i = 0; i < bubbleEls.length; i += 1) {
+        const el = bubbleEls[i];
+        if (!el || el.nodeType !== 1 || !el.getBoundingClientRect) continue;
+        const rect = el.getBoundingClientRect();
+        if (!rect || rect.width <= 0 || rect.height <= 0) continue;
+        const cs = getComputedStyle(el);
+        if (cs && isBubbleLike(el, rect, cs, vw, vh)) {
+          bubbleCandidates.push({ el, area: rect.width * rect.height });
+        }
+      }
+      bubbleCandidates.sort((a, b) => a.area - b.area);
+      const bubbleSet = new Set();
+      for (const cand of bubbleCandidates) {
+        let hasBubbleDescendant = false;
+        bubbleSet.forEach((chosen) => {
+          if (cand.el.contains(chosen)) hasBubbleDescendant = true;
+        });
+        if (!hasBubbleDescendant) bubbleSet.add(cand.el);
+      }
+
+      // 2) Backdrop fullscreen/edge-band opak -> transparan, wallpaper
+      // bawaan Muse -> disembunyikan. Elemen berisi banyak teks pesan
+      // (selain kontainer fullscreen utama) tidak disentuh.
+      const backdropSet = new Set();
+      const hideSet = new Set();
       const candidates = document.querySelectorAll('div, header, footer, nav, section, aside, main, canvas, img, video');
       for (let i = 0; i < candidates.length; i += 1) {
         const el = candidates[i];
         if (!el || el.nodeType !== 1) continue;
+        if (bubbleSet.has(el)) continue;
         if (el.closest('[role="dialog"], [aria-modal="true"]')) continue;
         const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
         if (!rect || rect.width <= 0 || rect.height <= 0) continue;
@@ -207,22 +268,41 @@ const INSTALLER_JS: &str = r#"(() => {
           // Wallpaper bawaan Muse: media fullscreen non-interaktif.
           const z = parseInt(cs.zIndex || '0', 10);
           if (isFullScreen && (cs.pointerEvents === 'none' || !Number.isFinite(z) || z <= 1)) {
-            el.setAttribute(HIDE_ATTR, '1');
+            hideSet.add(el);
           }
           continue;
         }
         if (hasDirectText(el)) continue;
-        if (isOpaqueBg(cs)) el.setAttribute(ATTR, '1');
+        if (isEdgeBand && !isFullScreen &&
+            (el.innerText || '').trim().length > 120) continue;
+        // Elemen yang sudah ditandai tampak transparan karena tanda itu
+        // sendiri; tanpa pengecualian ini scan berikutnya mencabutnya dan
+        // backdrop berkedip opak/transparan bergantian.
+        if (isOpaqueBg(cs) || el.hasAttribute(ATTR)) backdropSet.add(el);
       }
+
+      // 3) Terapkan hasil scan dan cabut tanda basi. Node DOM yang didaur
+      // ulang SPA (mis. setelah tab ditutup/dibuka lagi) tidak boleh
+      // mewarisi tanda transparan/sembunyi dari peran lamanya.
+      const applySet = (attr, set) => {
+        document.querySelectorAll('[' + attr + ']').forEach((el) => {
+          if (!set.has(el)) el.removeAttribute(attr);
+        });
+        set.forEach((el) => el.setAttribute(attr, '1'));
+      };
+      applySet(BUBBLE_ATTR, bubbleSet);
+      applySet(ATTR, backdropSet);
+      applySet(HIDE_ATTR, hideSet);
     };
 
     const scheduleScan = () => {
-      if (!cfg || rafPending || scanTimer !== null) return;
+      if (!cfg || scanTimer !== null) return;
+      // Timer polos, bukan requestAnimationFrame: rAF bisa tidak pernah
+      // jalan di WebView yang tab-nya baru dibuka ulang/background,
+      // dan scan yang macet berarti tanda basi tidak pernah dicabut.
       scanTimer = setTimeout(() => {
         scanTimer = null;
-        if (!cfg || rafPending) return;
-        rafPending = true;
-        requestAnimationFrame(scanBackdrops);
+        scanBackdrops();
       }, 120);
     };
 
@@ -278,6 +358,9 @@ mod tests {
     assert!(js.contains("__maamApplyChatTheme"));
     assert!(js.contains("data:image/jpeg;base64,"));
     assert!(js.contains("hiu-samudra"));
+    // Bubble pesan harus dipaksa kaca bertema (regresi tab dibuka lagi).
+    assert!(js.contains("data-maam-chat-bubble"));
+    assert!(js.contains("backdrop-filter"));
   }
 
   #[test]
