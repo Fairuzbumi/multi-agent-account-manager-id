@@ -1497,6 +1497,9 @@ class AccountWebActivity : AppCompatActivity() {
                     spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
                         view.evaluateJavascript(tzScript, null)
                     }
+                    spec.themeInitScript?.takeIf { it.isNotBlank() }?.let { themeScript ->
+                        view.evaluateJavascript(themeScript, null)
+                    }
                 }
 
                 override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
@@ -2153,6 +2156,19 @@ class AccountWebActivity : AppCompatActivity() {
                             tzScript,
                             setOf("*"),
                         )
+                    }
+                }
+            }
+            if (!isPopup) {
+                spec.themeInitScript?.takeIf { it.isNotBlank() }?.let { themeScript ->
+                    if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                        runCatching {
+                            WebViewCompat.addDocumentStartJavaScript(
+                                wv,
+                                themeScript,
+                                setOf("https://muse.ai", "https://*.muse.ai"),
+                            )
+                        }
                     }
                 }
             }

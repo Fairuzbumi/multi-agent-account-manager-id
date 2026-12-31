@@ -15,6 +15,7 @@ struct MobileAccountSessionSpec {
   let proxyUrl: String?
   let timezone: String?
   let timezoneInitScript: String?
+  let themeInitScript: String?
   let switchSeq: UInt64
   let viewInstanceId: UInt64
   let isColdStart: Bool
@@ -615,6 +616,11 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     if let tzScript = spec.timezoneInitScript, !tzScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       config.userContentController.addUserScript(
         WKUserScript(source: tzScript, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+      )
+    }
+    if let themeScript = spec.themeInitScript, !themeScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      config.userContentController.addUserScript(
+        WKUserScript(source: themeScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
       )
     }
 

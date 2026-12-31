@@ -1,3 +1,4 @@
+use crate::chat_theme;
 use crate::group_transport;
 use crate::group_transport::ResolvedMemberTransport;
 use crate::platform::{self, current_platform_name, ProxyTestResult};
@@ -4601,6 +4602,10 @@ struct InnerState {
   desktop_css_zoom_y: f64,
   #[cfg_attr(not(desktop), allow(dead_code))]
   desktop_effective_dark: bool,
+  /// Mode tema penuh dari frontend ("wallpaper:<id>", "cosmic", dst.)
+  /// untuk sinkronisasi background chat Muse.
+  app_theme_mode: String,
+  sync_chat_theme: bool,
   global_shortcut_active: bool,
   global_shortcut_error: Option<String>,
   active_group_id: Option<String>,
@@ -5092,6 +5097,8 @@ impl SessionManager {
         desktop_css_zoom_x: 1.0,
         desktop_css_zoom_y: 1.0,
         desktop_effective_dark: false,
+        app_theme_mode: "system".to_string(),
+        sync_chat_theme: true,
         global_shortcut_active: false,
         global_shortcut_error: None,
         active_group_id: None,
@@ -10627,6 +10634,7 @@ impl SessionManager {
         proxy_url: resolved_mobile_proxy,
         timezone,
         timezone_init_script,
+        theme_init_script: None,
         switch_seq: expected_seq,
         view_instance_id,
         is_cold_start: false,
@@ -15951,14 +15959,19 @@ impl SessionManager {
     app: &AppHandle,
     mode: &str,
     effective_dark: bool,
+    sync_chat_theme: bool,
   ) -> Result<(), String> {
     let mut locked = self.inner.lock().await;
     locked.desktop_effective_dark = effective_dark;
+    locked.app_theme_mode = mode.trim().to_string();
+    locked.sync_chat_theme = sync_chat_theme;
     #[cfg(desktop)]
     {
       let theme = match mode.trim() {
         "light" => Some(tauri::Theme::Light),
         "dark" => Some(tauri::Theme::Dark),
+        // Tema wallpaper/Cosmic berbasis gelap untuk jendela native.
+        m if m == "cosmic" || m.starts_with("wallpaper:") => Some(tauri::Theme::Dark),
         _ => None,
       };
       if let Some(main_win) = app.get_window("main") {
@@ -15969,17 +15982,29 @@ impl SessionManager {
         "window.__maamApplyHarkTheme && window.__maamApplyHarkTheme({});",
         if effective_dark { "true" } else { "false" }
       );
+      // Samakan background chat: terapkan wallpaper yang sama ke WebView
+      // Muse yang hangat, live tanpa reload.
+      let chat_js = chat_theme::build_chat_theme_js(mode.trim(), sync_chat_theme);
+      let chat_bg = chat_theme::chat_theme_bg_rgb(mode.trim(), sync_chat_theme)
+        .map(|(r, g, b)| tauri::webview::Color(r, g, b, 255));
       for (key, entry) in &locked.warm_pool {
         if key.provider_id.is_hark() {
           if let Some(wv) = app.get_webview(&entry.webview_label) {
             let _ = wv.set_background_color(Some(bg));
             let _ = wv.eval(&eval_js);
           }
+        } else if key.provider_id.is_muse() {
+          if let Some(wv) = app.get_webview(&entry.webview_label) {
+            if let Some(color) = chat_bg {
+              let _ = wv.set_background_color(Some(color));
+            }
+            let _ = wv.eval(&chat_js);
+          }
         }
       }
     }
     #[cfg(not(desktop))]
-    let _ = (app, mode);
+    let _ = app;
     Ok(())
   }
 
@@ -17103,6 +17128,8 @@ impl SessionManager {
     alive_flag: Arc<AtomicBool>,
     load_gen: Arc<AtomicU64>,
     effective_dark: bool,
+    app_theme_mode: &str,
+    sync_chat_theme: bool,
   ) -> tauri::webview::WebviewBuilder<tauri::Wry> {
     let alive_nav = Arc::clone(&alive_flag);
     let mgr_for_nav = Arc::clone(self);
@@ -17190,6 +17217,12 @@ impl SessionManager {
           }, true);
         })();"#,
         );
+    }
+
+    if key_for_load.provider_id.is_muse() {
+      // Samakan background chat dengan tema wallpaper yang dipilih.
+      let chat_theme_init = chat_theme::build_chat_theme_js(app_theme_mode, sync_chat_theme);
+      builder = builder.initialization_script(&chat_theme_init);
     }
 
     let timezone_js = timezone.map(platform::build_timezone_override_init_js);
@@ -17471,6 +17504,11 @@ impl SessionManager {
     if provider_spec.info.id.is_hark() {
       builder = builder.background_color(Self::hark_webview_bg_color(effective_dark));
     }
+    if provider_spec.info.id.is_muse() {
+      if let Some((r, g, b)) = chat_theme::chat_theme_bg_rgb(app_theme_mode, sync_chat_theme) {
+        builder = builder.background_color(tauri::webview::Color(r, g, b, 255));
+      }
+    }
 
     builder
   }
@@ -17537,7 +17575,7 @@ impl SessionManager {
     let retry_until = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
 
     loop {
-      let (proxy_url, timezone, provider_spec, effective_dark) = {
+      let (proxy_url, timezone, provider_spec, effective_dark, app_theme_mode, sync_chat_theme) = {
         let locked = self.inner.lock().await;
         if !Self::is_view_instance_valid(&locked, key, view_instance_id) {
           return Ok(());
@@ -17555,6 +17593,8 @@ impl SessionManager {
           account.timezone.clone(),
           spec,
           locked.desktop_effective_dark,
+          locked.app_theme_mode.clone(),
+          locked.sync_chat_theme,
         )
       };
       let builder = self.build_desktop_account_webview(
@@ -17571,6 +17611,8 @@ impl SessionManager {
         Arc::clone(alive_flag),
         Arc::clone(load_gen),
         effective_dark,
+        &app_theme_mode,
+        sync_chat_theme,
       );
       #[cfg(windows)]
       let builder =
@@ -18469,6 +18511,15 @@ impl SessionManager {
       proxy_url: resolved_mobile_proxy,
       timezone: account.timezone.clone(),
       timezone_init_script,
+      theme_init_script: if account.provider_id.is_muse() {
+        let locked = self.inner.lock().await;
+        Some(chat_theme::build_chat_theme_js(
+          &locked.app_theme_mode,
+          locked.sync_chat_theme,
+        ))
+      } else {
+        None
+      },
       switch_seq: expected_seq,
       view_instance_id,
       is_cold_start,

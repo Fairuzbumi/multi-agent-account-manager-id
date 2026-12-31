@@ -1,6 +1,11 @@
 export type ProviderId = string;
 export type AuthState = "unknown" | "authenticated" | "logged_out";
-export type ThemeMode = "system" | "light" | "dark";
+export type ThemeMode =
+  | "system"
+  | "light"
+  | "dark"
+  | "cosmic"
+  | `wallpaper:${string}`;
 
 export interface AccountKey {
   providerId: ProviderId;

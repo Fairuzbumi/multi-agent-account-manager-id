@@ -14,6 +14,15 @@ import {
   saveAccountGrouping,
   toggleSectionCollapsed,
 } from "./grouping";
+import {
+  COSMIC_THEME,
+  WALLPAPER_THEMES,
+  getWallpaperTheme,
+  isValidThemeMode,
+  isWallpaperMode,
+  wallpaperModeId,
+  type WallpaperTheme,
+} from "./themes";
 import "./styles.css";
 import type {
   AccountKey,
@@ -691,6 +700,7 @@ const ICON_SETTINGS = `<svg width="15" height="15" viewBox="0 0 24 24" fill="non
 const ICON_THEME_DARK = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
 const ICON_THEME_LIGHT = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="6.34" y2="6.34"/><line x1="17.66" y1="17.66" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="22" y2="12"/><line x1="6.34" y1="17.66" x2="4.93" y2="19.07"/><line x1="19.07" y1="4.93" x2="17.66" y2="6.34"/></svg>`;
 const ICON_THEME_SYSTEM = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>`;
+const ICON_THEME_SPARKLE = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15z"/></svg>`;
 const ICON_BOLT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`;
 const ICON_SORT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M6 12h12"/><path d="M10 18h4"/></svg>`;
 const ICON_GROUP = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 10h.01"/><path d="M12 10h.01"/><path d="M16 10h.01"/></svg>`;
@@ -915,6 +925,15 @@ function collectDashboardAlertItems(state: ManagerSnapshot): Array<{
 const syncingMsgIds = new Set<string>();
 
 const THEME_STORAGE_KEY = "maam_theme_mode";
+const SYNC_CHAT_THEME_STORAGE_KEY = "maam_sync_chat_theme";
+// Samakan background chat Muse dengan tema wallpaper (default aktif).
+let syncChatTheme: boolean = (() => {
+  try {
+    return localStorage.getItem(SYNC_CHAT_THEME_STORAGE_KEY) !== "0";
+  } catch {
+    return true;
+  }
+})();
 const systemDarkQuery = window.matchMedia("(prefers-color-scheme: dark)");
 let themeMode: ThemeMode = loadSavedThemeMode();
 let nativeLanguageUpdate = Promise.resolve();
@@ -930,8 +949,8 @@ function syncNativeLanguage(): Promise<void> {
 function loadSavedThemeMode(): ThemeMode {
   try {
     const raw = localStorage.getItem(THEME_STORAGE_KEY);
-    if (raw === "light" || raw === "dark" || raw === "system") {
-      return raw;
+    if (raw && isValidThemeMode(raw)) {
+      return raw as ThemeMode;
     }
   } catch {
     // ignore storage errors
@@ -939,36 +958,95 @@ function loadSavedThemeMode(): ThemeMode {
   return "system";
 }
 
+function activeWallpaperTheme(): WallpaperTheme | null {
+  if (!isWallpaperMode(themeMode)) return null;
+  return getWallpaperTheme(wallpaperModeId(themeMode));
+}
+
 function effectiveTheme(): "light" | "dark" {
   if (themeMode === "system") {
     return systemDarkQuery.matches ? "dark" : "light";
   }
-  return themeMode;
+  if (themeMode === "light") return "light";
+  // dark, cosmic, dan semua tema wallpaper berbasis gelap.
+  return "dark";
 }
+
+const THEME_CSS_VARS = [
+  "--theme-accent",
+  "--theme-accent-hover",
+  "--theme-panel-rgb",
+  "--theme-overlay",
+  "--theme-bg-image",
+  "--theme-bg-position",
+  "--theme-bg-position-mobile",
+  "--theme-text",
+  "--theme-text-sub",
+  "--theme-text-muted",
+] as const;
 
 function applyTheme(): void {
   const effective = effectiveTheme();
-  document.documentElement.dataset.theme = effective;
+  const root = document.documentElement;
+  root.dataset.theme = effective;
+  const wallpaper = activeWallpaperTheme();
+  const cosmic = themeMode === "cosmic";
+  if (wallpaper || cosmic) {
+    const def = wallpaper ?? COSMIC_THEME;
+    root.dataset.themeVariant = wallpaper ? "wallpaper" : "cosmic";
+    root.style.setProperty("--theme-accent", def.accent);
+    root.style.setProperty("--theme-accent-hover", def.accentHover);
+    root.style.setProperty("--theme-panel-rgb", def.panelRgb);
+    root.style.setProperty("--theme-overlay", String(def.overlay));
+    root.style.setProperty("--theme-text", def.text);
+    root.style.setProperty("--theme-text-sub", def.textSub);
+    root.style.setProperty("--theme-text-muted", def.textMuted);
+    if (wallpaper) {
+      root.style.setProperty("--theme-bg-image", `url("${wallpaper.image}")`);
+      root.style.setProperty("--theme-bg-position", wallpaper.position);
+      root.style.setProperty(
+        "--theme-bg-position-mobile",
+        wallpaper.positionMobile ?? wallpaper.position
+      );
+    } else {
+      root.style.removeProperty("--theme-bg-image");
+      root.style.removeProperty("--theme-bg-position");
+      root.style.removeProperty("--theme-bg-position-mobile");
+    }
+  } else {
+    delete root.dataset.themeVariant;
+    for (const name of THEME_CSS_VARS) {
+      root.style.removeProperty(name);
+    }
+  }
   void invoke("set_app_theme", {
+    // Kirim mode penuh: backend memetakan wallpaper/cosmic ke dark untuk
+    // jendela native dan memakai id tema untuk background chat Muse.
     mode: themeMode,
     effectiveDark: effective === "dark",
+    syncChatTheme,
   }).catch(() => {});
 }
 
 function themeLabel(mode: ThemeMode): string {
   if (mode === "dark") return t("深色");
   if (mode === "light") return t("浅色");
+  if (mode === "cosmic") return COSMIC_THEME.shortName;
+  if (isWallpaperMode(mode)) {
+    return getWallpaperTheme(wallpaperModeId(mode))?.shortName ?? t("跟随");
+  }
   return t("跟随");
 }
 
 function themeIcon(mode: ThemeMode): string {
   if (mode === "dark") return ICON_THEME_DARK;
   if (mode === "light") return ICON_THEME_LIGHT;
+  if (mode === "cosmic" || isWallpaperMode(mode)) return ICON_THEME_SPARKLE;
   return ICON_THEME_SYSTEM;
 }
 
-function cycleThemeMode(): void {
-  themeMode = themeMode === "system" ? "light" : themeMode === "light" ? "dark" : "system";
+function setThemeMode(next: ThemeMode): void {
+  themeMode = next;
   try {
     localStorage.setItem(THEME_STORAGE_KEY, themeMode);
   } catch {
@@ -976,6 +1054,21 @@ function cycleThemeMode(): void {
   }
   applyTheme();
   rerenderPreservingScroll();
+}
+
+function cycleThemeMode(): void {
+  // Rail hanya memutar tema dasar + Cosmic Violet. Tema wallpaper
+  // dipilih dari galeri di Pengaturan; klik rail saat wallpaper aktif
+  // kembali ke Sistem.
+  const next: ThemeMode =
+    themeMode === "system"
+      ? "light"
+      : themeMode === "light"
+        ? "dark"
+        : themeMode === "dark"
+          ? "cosmic"
+          : "system";
+  setThemeMode(next);
 }
 
 applyTheme();
@@ -4894,6 +4987,41 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <option value="id" lang="id" ${getLanguage() === "id" ? "selected" : ""}>Bahasa Indonesia</option>
             </select>
           </label>
+          <div class="setting-field theme-gallery-field">
+            <div class="setting-field-head">
+              <span class="modal-desc">${tHtml("外观主题")}</span>
+            </div>
+            <div class="theme-mode-chips">
+              ${([
+                { mode: "system" as ThemeMode, label: t("跟随") },
+                { mode: "light" as ThemeMode, label: t("浅色") },
+                { mode: "dark" as ThemeMode, label: t("深色") },
+                { mode: "cosmic" as ThemeMode, label: COSMIC_THEME.name },
+              ])
+                .map(
+                  (opt) =>
+                    `<button class="theme-mode-chip${themeMode === opt.mode ? " active" : ""}" type="button" data-theme-option="${opt.mode}" ${saving ? "disabled" : ""}>${escapeHtml(opt.label)}</button>`
+                )
+                .join("")}
+            </div>
+            <div class="theme-gallery-grid">
+              ${WALLPAPER_THEMES.map((theme) => {
+                const mode = `wallpaper:${theme.id}` as ThemeMode;
+                const active = themeMode === mode;
+                return `<button class="theme-thumb${active ? " active" : ""}" type="button" data-theme-option="${mode}" title="${escapeHtml(theme.name)}" aria-pressed="${active}" ${saving ? "disabled" : ""}>
+                  <img class="theme-thumb-img" src="${theme.image}" alt="" loading="lazy" />
+                  <span class="theme-thumb-name"><span class="theme-thumb-dot" style="background:${theme.accent}"></span>${escapeHtml(theme.name)}</span>
+                  ${active ? `<span class="theme-thumb-check" aria-hidden="true">✓</span>` : ""}
+                </button>`;
+              }).join("")}
+            </div>
+            <div class="modal-hint">${tHtml("壁纸主题会把图片设为应用背景并配上玻璃面板，点选立即生效并自动保存。")}</div>
+            <label class="setting-row" for="modal-sync-chat-theme-checkbox">
+              <span class="setting-label">${tHtml("同步聊天背景")}</span>
+              <input id="modal-sync-chat-theme-checkbox" class="setting-checkbox" type="checkbox" ${syncChatTheme ? "checked" : ""} ${saving ? "disabled" : ""} />
+            </label>
+            <div class="modal-hint">${tHtml("开启后，壁纸主题也会应用到 Muse 聊天背景，点选主题时两者一起更换。")}</div>
+          </div>
           <div class="notify-sound-panel">
             <div class="notify-sound-row">
               <span class="notify-sound-label">${tHtml("字体与界面缩放")}</span>
@@ -11214,6 +11342,27 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     void syncNativeLanguage();
     rerenderPreservingScroll();
     document.querySelector<HTMLSelectElement>("#modal-language-select")?.focus({ preventScroll: true });
+  });
+
+  document
+    .querySelector<HTMLInputElement>("#modal-sync-chat-theme-checkbox")
+    ?.addEventListener("change", (event) => {
+      syncChatTheme = (event.currentTarget as HTMLInputElement).checked;
+      try {
+        localStorage.setItem(SYNC_CHAT_THEME_STORAGE_KEY, syncChatTheme ? "1" : "0");
+      } catch {
+        // ignore storage errors
+      }
+      applyTheme();
+    });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-theme-option]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "settings" || modal.saving) return;
+      const next = btn.dataset.themeOption ?? "";
+      if (!isValidThemeMode(next)) return;
+      setThemeMode(next as ThemeMode);
+    });
   });
 
   const syncZoomControlsDom = (zoomVal: number) => {

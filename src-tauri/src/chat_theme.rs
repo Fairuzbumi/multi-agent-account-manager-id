@@ -1,0 +1,312 @@
+// "Samakan background chat": tema wallpaper yang dipilih di Pengaturan juga
+// diterapkan sebagai background WebView chat Muse, supaya shell aplikasi dan
+// area chat memakai wallpaper yang sama (sekali klik, dua-duanya ganti).
+//
+// Polanya menggeneralisasi override tema Hark yang sudah ada
+// (build_hark_theme_override_js di session_manager.rs): script injeksi
+// memasang <style> + overlay wallpaper, memindai backdrop fullscreen/edge-band
+// yang opak lalu memaksanya transparan, dan menerapkan ulang lewat
+// MutationObserver saat SPA Muse berubah. Hanya untuk akun Muse; Hark punya
+// override sendiri dan tidak disentuh di sini.
+
+struct ChatThemeDef {
+  id: &'static str,
+  overlay: f64,
+  panel_rgb: (u8, u8, u8),
+  accent: &'static str,
+  position: &'static str,
+  position_mobile: &'static str,
+  image_svg: Option<&'static str>,
+}
+
+// Nilai overlay/panel/aksen/titik fokus disamakan dengan src/themes.ts.
+// Gambar diambil dari sumber tunggal public/themes/<slug>.svg: JPEG asli
+// tersemat sebagai base64 di dalam SVG teks (lossless, bisa di-push sebagai
+// teks); payload-nya diekstrak untuk injeksi background chat.
+const DEFS: &[ChatThemeDef] = &[
+  ChatThemeDef { id: "sakura-taman", overlay: 0.44, panel_rgb: (58, 32, 44), accent: "#d6567f", position: "50% 50%", position_mobile: "50% 50%", image_svg: Some(include_str!("../../public/themes/sakura-taman.svg")) },
+  ChatThemeDef { id: "pantai-biru", overlay: 0.42, panel_rgb: (8, 47, 73), accent: "#0284c7", position: "100% 15%", position_mobile: "66% 20%", image_svg: Some(include_str!("../../public/themes/pantai-biru.svg")) },
+  ChatThemeDef { id: "penjaga-kabut", overlay: 0.35, panel_rgb: (24, 26, 30), accent: "#a8b0bc", position: "68% 50%", position_mobile: "88% 50%", image_svg: Some(include_str!("../../public/themes/penjaga-kabut.svg")) },
+  ChatThemeDef { id: "mata-sakura", overlay: 0.42, panel_rgb: (59, 18, 38), accent: "#ec4899", position: "50% 36%", position_mobile: "50% 36%", image_svg: Some(include_str!("../../public/themes/mata-sakura.svg")) },
+  ChatThemeDef { id: "torii-berkabut", overlay: 0.42, panel_rgb: (22, 38, 28), accent: "#4c9a5f", position: "50% 50%", position_mobile: "34% 50%", image_svg: Some(include_str!("../../public/themes/torii-berkabut.svg")) },
+  ChatThemeDef { id: "hiu-samudra", overlay: 0.34, panel_rgb: (6, 42, 48), accent: "#14b8a6", position: "68% 50%", position_mobile: "80% 50%", image_svg: Some(include_str!("../../public/themes/hiu-samudra.svg")) },
+  ChatThemeDef { id: "gua-kristal-ungu", overlay: 0.34, panel_rgb: (27, 17, 58), accent: "#8b5cf6", position: "50% 50%", position_mobile: "50% 50%", image_svg: Some(include_str!("../../public/themes/gua-kristal-ungu.svg")) },
+  ChatThemeDef { id: "gadis-toska", overlay: 0.40, panel_rgb: (8, 47, 58), accent: "#06b6d4", position: "64% 28%", position_mobile: "57% 28%", image_svg: Some(include_str!("../../public/themes/gadis-toska.svg")) },
+  ChatThemeDef { id: "kimono-ungu", overlay: 0.36, panel_rgb: (38, 18, 64), accent: "#a855f7", position: "74% 30%", position_mobile: "88% 30%", image_svg: Some(include_str!("../../public/themes/kimono-ungu.svg")) },
+  ChatThemeDef { id: "sayap-putih", overlay: 0.48, panel_rgb: (30, 32, 38), accent: "#cbd5e1", position: "38% 50%", position_mobile: "23% 50%", image_svg: Some(include_str!("../../public/themes/sayap-putih.svg")) },
+  ChatThemeDef { id: "sayap-hitam", overlay: 0.38, panel_rgb: (18, 18, 22), accent: "#a1a1aa", position: "50% 50%", position_mobile: "53% 50%", image_svg: Some(include_str!("../../public/themes/sayap-hitam.svg")) },
+  // Cosmic Violet: versi gradien CSS, tanpa gambar.
+  ChatThemeDef { id: "cosmic", overlay: 0.30, panel_rgb: (30, 20, 64), accent: "#8b5cf6", position: "50% 50%", position_mobile: "50% 50%", image_svg: None },
+];
+
+fn def_for_mode(mode: &str) -> Option<&'static ChatThemeDef> {
+  let id = if mode == "cosmic" {
+    "cosmic"
+  } else {
+    mode.strip_prefix("wallpaper:")?
+  };
+  DEFS.iter().find(|def| def.id == id)
+}
+
+/// Warna latar native WebView (anti-flicker) saat sinkronisasi aktif.
+pub fn chat_theme_bg_rgb(mode: &str, sync_enabled: bool) -> Option<(u8, u8, u8)> {
+  if !sync_enabled {
+    return None;
+  }
+  def_for_mode(mode).map(|def| def.panel_rgb)
+}
+
+/// Ekstrak data URI JPEG dari SVG tema. Format SVG-nya kita hasilkan sendiri
+/// (satu <image href="data:image/jpeg;base64,..."/>), tapi parsing tetap
+/// defensif: payload harus base64 murni, kalau tidak, anggap tidak ada gambar
+/// (injeksi jatuh ke gradien warna tema).
+fn extract_jpeg_data_uri(svg: &str) -> Option<String> {
+  const MARKER: &str = "data:image/jpeg;base64,";
+  let start = svg.find(MARKER)? + MARKER.len();
+  let payload: String = svg[start..]
+    .chars()
+    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+    .collect();
+  if payload.is_empty() || payload.len() % 4 != 0 {
+    return None;
+  }
+  Some(format!("{MARKER}{payload}"))
+}
+
+fn config_json(mode: &str, sync_enabled: bool) -> String {
+  let Some(def) = def_for_mode(mode).filter(|_| sync_enabled) else {
+    return "null".to_string();
+  };
+  let image = def
+    .image_svg
+    .and_then(extract_jpeg_data_uri);
+  serde_json::json!({
+    "id": def.id,
+    "image": image,
+    "overlay": def.overlay,
+    "panel": format!("{}, {}, {}", def.panel_rgb.0, def.panel_rgb.1, def.panel_rgb.2),
+    "accent": def.accent,
+    "position": def.position,
+    "positionMobile": def.position_mobile,
+  })
+  .to_string()
+}
+
+/// Script injeksi lengkap: memasang window.__maamApplyChatTheme (idempoten)
+/// lalu langsung menerapkan konfigurasi tema saat ini. Dipakai sebagai
+/// initialization_script desktop/mobile dan sebagai eval live-update.
+pub fn build_chat_theme_js(mode: &str, sync_enabled: bool) -> String {
+  INSTALLER_JS.replace("__MAAM_CHAT_THEME_CFG__", &config_json(mode, sync_enabled))
+}
+
+const INSTALLER_JS: &str = r#"(() => {
+  const STYLE_ID = '__maam_chat_theme';
+  const ATTR = 'data-maam-chat-bg';
+  const HIDE_ATTR = 'data-maam-chat-hide';
+  const FALLBACK_CLASS = '__maam-chat-theme-fallback';
+
+  if (!window.__maamChatThemeInstalled) {
+    window.__maamChatThemeInstalled = true;
+    let cfg = null;
+    let observer = null;
+    let scanTimer = null;
+    let rafPending = false;
+
+    const isMuseHost = () => {
+      const host = (location.hostname || '').toLowerCase();
+      return host === 'muse.ai' || host.endsWith('.muse.ai');
+    };
+
+    const gradientCss = () => {
+      if (!cfg) return 'none';
+      const panel = 'rgb(' + cfg.panel + ')';
+      return 'radial-gradient(120% 90% at 80% 0%, ' + cfg.accent + '55 0%, transparent 55%),' +
+        'radial-gradient(100% 80% at 10% 100%, ' + cfg.accent + '33 0%, transparent 50%),' +
+        'linear-gradient(160deg, ' + panel + ' 0%, #0b0b12 100%)';
+    };
+
+    const wallpaperCss = () => {
+      if (!cfg) return 'none';
+      const scrim = 'linear-gradient(rgba(5,5,10,' + cfg.overlay + '), rgba(5,5,10,' + cfg.overlay + '))';
+      if (cfg.image && !document.documentElement.classList.contains(FALLBACK_CLASS)) {
+        return scrim + ', url("' + cfg.image + '")';
+      }
+      return scrim + ', ' + gradientCss();
+    };
+
+    const ensureStyle = () => {
+      if (!cfg) return;
+      let st = document.getElementById(STYLE_ID);
+      if (!st) {
+        st = document.createElement('style');
+        st.id = STYLE_ID;
+        (document.head || document.documentElement).appendChild(st);
+      }
+      const bg = wallpaperCss();
+      st.textContent =
+        'html { background-color: rgb(' + cfg.panel + ') !important; }' +
+        'html, body { background-image: ' + bg + ' !important;' +
+        ' background-size: cover !important; background-repeat: no-repeat !important;' +
+        ' background-position: ' + cfg.position + ' !important;' +
+        ' background-attachment: fixed !important; }' +
+        '@media (max-width: 640px) { html, body { background-position: ' + cfg.positionMobile + ' !important; } }' +
+        '[' + ATTR + '="1"] { background: transparent !important;' +
+        ' background-color: transparent !important; background-image: none !important;' +
+        ' box-shadow: none !important; }' +
+        '[' + HIDE_ATTR + '="1"] { opacity: 0 !important; }';
+    };
+
+    const clearOverrides = () => {
+      const st = document.getElementById(STYLE_ID);
+      if (st && st.parentNode) st.parentNode.removeChild(st);
+      document.documentElement.classList.remove(FALLBACK_CLASS);
+      document.querySelectorAll('[' + ATTR + ']').forEach((el) => el.removeAttribute(ATTR));
+      document.querySelectorAll('[' + HIDE_ATTR + ']').forEach((el) => el.removeAttribute(HIDE_ATTR));
+    };
+
+    const isOpaqueBg = (cs) => {
+      if (!cs) return false;
+      if (cs.backgroundImage && cs.backgroundImage !== 'none') return true;
+      const m = (cs.backgroundColor || '').match(/rgba?\(\s*[\d.]+[,\s]+[\d.]+[,\s]+[\d.]+(?:[,/\s]+([\d.]+%?))?\s*\)/i);
+      if (m) {
+        let a = 1;
+        if (m[1] !== undefined) a = m[1].endsWith('%') ? parseFloat(m[1]) / 100 : parseFloat(m[1]);
+        return a > 0.12;
+      }
+      return /oklch\(/.test(cs.backgroundColor || '');
+    };
+
+    const hasDirectText = (el) => {
+      for (let n = el.firstChild; n; n = n.nextSibling) {
+        if (n.nodeType === 3 && n.textContent && n.textContent.trim().length > 0) return true;
+      }
+      return false;
+    };
+
+    const scanBackdrops = () => {
+      rafPending = false;
+      if (!cfg || !isMuseHost() || !document.body) return;
+      ensureStyle();
+      const vw = window.innerWidth || 1000;
+      const vh = window.innerHeight || 700;
+      const candidates = document.querySelectorAll('div, header, footer, nav, section, aside, main, canvas, img, video');
+      for (let i = 0; i < candidates.length; i += 1) {
+        const el = candidates[i];
+        if (!el || el.nodeType !== 1) continue;
+        if (el.closest('[role="dialog"], [aria-modal="true"]')) continue;
+        const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        if (!rect || rect.width <= 0 || rect.height <= 0) continue;
+        const isFullScreen = rect.width >= vw * 0.85 && rect.height >= vh * 0.85;
+        const isEdgeBand = rect.width >= vw * 0.72 && rect.height < vh * 0.85 &&
+          (rect.top <= 48 || rect.bottom >= vh - 48);
+        if (!isFullScreen && !isEdgeBand) continue;
+        const tag = el.tagName;
+        const cs = getComputedStyle(el);
+        if (!cs) continue;
+        if (tag === 'CANVAS' || tag === 'IMG' || tag === 'VIDEO') {
+          // Wallpaper bawaan Muse: media fullscreen non-interaktif.
+          const z = parseInt(cs.zIndex || '0', 10);
+          if (isFullScreen && (cs.pointerEvents === 'none' || !Number.isFinite(z) || z <= 1)) {
+            el.setAttribute(HIDE_ATTR, '1');
+          }
+          continue;
+        }
+        if (hasDirectText(el)) continue;
+        if (isOpaqueBg(cs)) el.setAttribute(ATTR, '1');
+      }
+    };
+
+    const scheduleScan = () => {
+      if (!cfg || rafPending || scanTimer !== null) return;
+      scanTimer = setTimeout(() => {
+        scanTimer = null;
+        if (!cfg || rafPending) return;
+        rafPending = true;
+        requestAnimationFrame(scanBackdrops);
+      }, 120);
+    };
+
+    window.__maamApplyChatTheme = (next) => {
+      cfg = next || null;
+      if (!isMuseHost()) return;
+      if (!cfg) {
+        if (scanTimer !== null) { clearTimeout(scanTimer); scanTimer = null; }
+        if (observer) { observer.disconnect(); observer = null; }
+        clearOverrides();
+        return;
+      }
+      document.documentElement.classList.remove(FALLBACK_CLASS);
+      if (cfg.image) {
+        // Kalau CSP memblokir gambar data:, jatuh ke gradien warna tema.
+        const probe = new Image();
+        probe.onerror = () => {
+          document.documentElement.classList.add(FALLBACK_CLASS);
+          ensureStyle();
+        };
+        probe.src = cfg.image;
+      }
+      ensureStyle();
+      scanBackdrops();
+      if (!observer && document.documentElement) {
+        observer = new MutationObserver(scheduleScan);
+        observer.observe(document.documentElement, {
+          childList: true, subtree: true, attributes: true,
+          attributeFilter: ['class', 'style'],
+        });
+      }
+    };
+  }
+
+  const apply = () => {
+    if (window.__maamApplyChatTheme) window.__maamApplyChatTheme(__MAAM_CHAT_THEME_CFG__);
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', apply, { once: true });
+  }
+  apply();
+  window.addEventListener('load', apply);
+})();
+"#;
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn wallpaper_mode_builds_data_uri_js() {
+    let js = build_chat_theme_js("wallpaper:hiu-samudra", true);
+    assert!(js.contains("__maamApplyChatTheme"));
+    assert!(js.contains("data:image/jpeg;base64,"));
+    assert!(js.contains("hiu-samudra"));
+  }
+
+  #[test]
+  fn disabled_or_plain_modes_clear() {
+    assert!(build_chat_theme_js("wallpaper:hiu-samudra", false).contains("null"));
+    assert!(build_chat_theme_js("dark", true).contains("null"));
+    assert!(build_chat_theme_js("wallpaper:tidak-ada", true).contains("null"));
+  }
+
+  #[test]
+  fn svg_payload_extraction_is_lossless_shape() {
+    let svg = r#"<svg><image href="data:image/jpeg;base64,/9j/2Q=="/></svg>"#;
+    assert_eq!(
+      extract_jpeg_data_uri(svg).as_deref(),
+      Some("data:image/jpeg;base64,/9j/2Q==")
+    );
+    assert_eq!(extract_jpeg_data_uri("<svg/>"), None);
+    assert_eq!(extract_jpeg_data_uri("data:image/jpeg;base64,!!"), None);
+    // Setiap tema wallpaper harus menghasilkan payload dari SVG-nya.
+    for def in DEFS.iter().filter(|d| d.id != "cosmic") {
+      let uri = def.image_svg.and_then(extract_jpeg_data_uri);
+      assert!(uri.is_some(), "tema {} tanpa payload", def.id);
+    }
+  }
+
+  #[test]
+  fn cosmic_is_gradient_without_image() {
+    let js = build_chat_theme_js("cosmic", true);
+    assert!(js.contains("\"cosmic\""));
+    assert!(!js.contains("data:image/jpeg"));
+  }
+}

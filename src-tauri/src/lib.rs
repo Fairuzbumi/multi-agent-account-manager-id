@@ -1,3 +1,4 @@
+mod chat_theme;
 mod group_transport;
 mod platform;
 mod protocol_client;
@@ -693,11 +694,14 @@ async fn set_app_theme(
   webview: tauri::Webview,
   mode: String,
   effective_dark: bool,
+  sync_chat_theme: bool,
 ) -> Result<(), String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以切换应用主题".to_string());
   }
-  mgr.set_app_theme(&app, &mode, effective_dark).await
+  mgr
+    .set_app_theme(&app, &mode, effective_dark, sync_chat_theme)
+    .await
 }
 
 #[tauri::command]
