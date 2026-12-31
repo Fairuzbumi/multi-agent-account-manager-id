@@ -134,6 +134,28 @@ const INSTALLER_JS: &str = r#"(() => {
       return scrim + ', ' + gradientCss();
     };
 
+    // Warna bubble Varian D: kaca jenuh dari aksen tema dicampur panel.
+    // Aksen terang (mis. Sayap Putih #cbd5e1) digelapkan sampai luminansinya
+    // cukup rendah supaya teks putih semibold tetap kontras di semua tema.
+    const bubbleBgCss = () => {
+      const panel = cfg.panel.split(',').map((v) => parseFloat(v) || 0);
+      const hex = (cfg.accent || '').replace('#', '');
+      let accent = panel;
+      if (/^[0-9a-f]{6}$/i.test(hex)) {
+        accent = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
+      }
+      let rgb = accent.map((v, i) => v * 0.58 + panel[i] * 0.42);
+      const luminance = (c) => c.reduce((sum, v, i) => {
+        const s = v / 255;
+        const lin = s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+        return sum + lin * [0.2126, 0.7152, 0.0722][i];
+      }, 0);
+      for (let guard = 0; guard < 24 && luminance(rgb) > 0.16; guard += 1) {
+        rgb = rgb.map((v) => v * 0.88);
+      }
+      return 'rgba(' + rgb.map((v) => Math.round(v)).join(', ') + ', 0.78)';
+    };
+
     const ensureStyle = () => {
       if (!cfg) return;
       let st = document.getElementById(STYLE_ID);
@@ -154,14 +176,28 @@ const INSTALLER_JS: &str = r#"(() => {
         ' background-color: transparent !important; background-image: none !important;' +
         ' box-shadow: none !important; }' +
         '[' + HIDE_ATTR + '="1"] { opacity: 0 !important; }' +
-        // Bubble pesan dipaksa kaca bertema: setelah tab ditutup/dibuka lagi
-        // Muse kadang merender bubble transparan di atas wallpaper sinkron,
-        // teks jadi langsung menempel di gambar dan susah dibaca.
-        '[' + BUBBLE_ATTR + '="1"] { background: rgba(' + cfg.panel + ', 0.62) !important;' +
+        // Bubble pesan Varian D (pilihan Fai, semua tema): kaca jenuh
+        // mengikuti aksen tema + teks putih semibold rounded. Setelah tab
+        // ditutup/dibuka lagi Muse kadang merender bubble transparan di
+        // atas wallpaper sinkron, jadi background-nya dipaksa di sini.
+        '[' + BUBBLE_ATTR + '="1"] { background: ' + bubbleBgCss() + ' !important;' +
         ' background-image: none !important;' +
-        ' -webkit-backdrop-filter: blur(14px) saturate(1.2) !important;' +
-        ' backdrop-filter: blur(14px) saturate(1.2) !important;' +
-        ' box-shadow: inset 0 0 0 1px rgba(255,255,255,0.09), 0 4px 24px rgba(0,0,0,0.25) !important; }';
+        ' -webkit-backdrop-filter: blur(14px) saturate(1.35) !important;' +
+        ' backdrop-filter: blur(14px) saturate(1.35) !important;' +
+        ' box-shadow: inset 0 0 0 1px rgba(255,255,255,0.14), 0 4px 24px rgba(0,0,0,0.28) !important; }' +
+        '[' + BUBBLE_ATTR + '="1"],' +
+        ' [' + BUBBLE_ATTR + '="1"] *:not(pre, pre *, code, code *, kbd, kbd *, samp, samp *) {' +
+        ' color: #fff !important; font-weight: 600 !important;' +
+        ' font-family: "Segoe UI Rounded", "SF Pro Rounded", ui-rounded,' +
+        ' "Segoe UI", system-ui, sans-serif !important;' +
+        ' text-shadow: 0 1px 3px rgba(0,0,0,0.45) !important; }' +
+        // Kode di dalam bubble tetap mono + bobot normal (tidak ikut
+        // semibold rounded lewat pewarisan dari bubble).
+        '[' + BUBBLE_ATTR + '="1"] pre, [' + BUBBLE_ATTR + '="1"] code,' +
+        ' [' + BUBBLE_ATTR + '="1"] kbd, [' + BUBBLE_ATTR + '="1"] samp,' +
+        ' [' + BUBBLE_ATTR + '="1"] pre *, [' + BUBBLE_ATTR + '="1"] code * {' +
+        ' font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;' +
+        ' font-weight: 400 !important; text-shadow: none !important; }';
       // Jangan tulis ulang CSS yang sama: itu memicu MutationObserver
       // dan scan tanpa henti.
       if (st.textContent !== css) st.textContent = css;
