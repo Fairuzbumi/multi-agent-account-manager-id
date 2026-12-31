@@ -188,8 +188,12 @@ jobs:
             src-tauri/gen/android/app/build/outputs/apk/universal/release/*-unsigned.apk
       - name: Verify APK signature
         run: |
-          shopt -s nullglob
-          signed_apks=("$RUNNER_TEMP"/account-manager-debug.apk "$RUNNER_TEMP"/account-manager-release.apk)
+         signed_apks=()
+          for apk in "$RUNNER_TEMP/account-manager-debug.apk" "$RUNNER_TEMP/account-manager-release.apk"; do
+           if [ -f "$apk" ]; then
+            signed_apks+=("$apk")
+           fi
+         done
           if [ "${#signed_apks[@]}" -eq 0 ]; then
             echo "Tidak ada APK bertanda tangan untuk diverifikasi (keystore belum diset)."
             exit 0
