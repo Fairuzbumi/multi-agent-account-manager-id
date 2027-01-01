@@ -105,24 +105,28 @@ const INSTALLER_JS: &str = r#"(() => {
   const HIDE_ATTR = 'data-maam-chat-hide';
   const BUBBLE_ATTR = 'data-maam-chat-bubble';
   const PSEUDO_ATTR = 'data-maam-chat-bubble-pseudo';
+  const CLIP_ATTR = 'data-maam-chat-bubble-clip';
   const FALLBACK_CLASS = '__maam-chat-theme-fallback';
-  // DIAGNOSTIK SEMENTARA (build diag1): overlay kecil pojok kanan bawah
+  // DIAGNOSTIK SEMENTARA (build diag2): overlay kecil pojok kanan bawah
   // menampilkan statistik scan terakhir, karena bubble asli Muse tetap
   // tidak kena Varian D dan heuristik tidak boleh ditebak lagi. Cabut
   // blok DIAG ini (dan penghitungnya) setelah penyebabnya ketemu.
-  const DIAG_VERSION = 'diag1';
+  const DIAG_VERSION = 'diag2';
   const DIAG_ID = '__maam_diag';
   let diagStats = null;
   let diagCounting = false;
   const newDiagStats = () => ({
     scanned: 0, marked: 0, roots: 0, shadow: 0,
     iframeSame: 0, iframeCross: 0, opaqueRoundedRejected: 0,
-    reasons: {}, errors: 0,
+    reasons: {}, errors: 0, vw: 0, rejectedWidths: [], markedWidths: [],
   });
-  const diagReason = (reason) => {
+  const diagReason = (reason, rect) => {
     if (!diagStats) return;
     diagStats.opaqueRoundedRejected += 1;
     diagStats.reasons[reason] = (diagStats.reasons[reason] || 0) + 1;
+    if (reason === 'lebar' && rect && diagStats.rejectedWidths.length < 4) {
+      diagStats.rejectedWidths.push(Math.round(rect.width));
+    }
   };
   // Atribut diulang untuk menaikkan spesifisitas: CSS Muse yang memakai
   // !important dengan beberapa class tidak boleh mengalahkan gaya bubble.
@@ -136,8 +140,9 @@ const INSTALLER_JS: &str = r#"(() => {
     let safetyTimer = null;
     // Gaya inline asli bubble yang ditimpa, untuk dipulihkan saat tema mati.
     const savedInline = new WeakMap();
-    const INLINE_PROPS = ['background', 'background-image', 'color', 'font-weight',
-      'font-family', 'text-shadow', '-webkit-backdrop-filter', 'backdrop-filter', 'box-shadow'];
+    const INLINE_PROPS = ['background', 'background-image', 'background-clip',
+      'color', 'font-weight', 'font-family', 'text-shadow',
+      '-webkit-backdrop-filter', 'backdrop-filter', 'box-shadow'];
 
     const isMuseHost = () => {
       const host = (location.hostname || '').toLowerCase();
@@ -212,6 +217,12 @@ const INSTALLER_JS: &str = r#"(() => {
         ' -webkit-backdrop-filter: blur(14px) saturate(1.35) !important;' +
         ' backdrop-filter: blur(14px) saturate(1.35) !important;' +
         ' box-shadow: inset 0 0 0 1px rgba(255,255,255,0.14), 0 4px 24px rgba(0,0,0,0.28) !important; }' +
+        // Bubble berupa baris selebar kontainer yang background-nya
+        // terpotong padding/clip: gaya tema harus terpotong sama, kalau
+        // tidak seluruh baris jadi berwarna, bukan bubble-nya saja.
+        BSEL + '[' + CLIP_ATTR + '="1"] { background-clip: content-box !important;' +
+        ' -webkit-backdrop-filter: none !important; backdrop-filter: none !important;' +
+        ' box-shadow: none !important; }' +
         // Background bubble yang digambar pseudo-element: matikan, warna
         // tema dipasang di elemennya sendiri.
         '[' + PSEUDO_ATTR + '="1"]::before, [' + PSEUDO_ATTR + '="1"]::after {' +
@@ -325,8 +336,10 @@ const INSTALLER_JS: &str = r#"(() => {
     const applyInlineBubble = (el) => {
       // Jangan tulis ulang gaya yang sama: mutasi atribut style memicu
       // observer dan scan berputar tanpa henti.
-      if (el.__maamInlineBg === bubbleBgCss()) return;
-      el.__maamInlineBg = bubbleBgCss();
+      const clip = el.__maamVisualClip || '';
+      const cacheKey = bubbleBgCss() + '|' + clip;
+      if (el.__maamInlineBg === cacheKey) return;
+      el.__maamInlineBg = cacheKey;
       if (!savedInline.has(el)) {
         const saved = {};
         INLINE_PROPS.forEach((prop) => {
@@ -339,13 +352,21 @@ const INSTALLER_JS: &str = r#"(() => {
       }
       el.style.setProperty('background', bubbleBgCss(), 'important');
       el.style.setProperty('background-image', 'none', 'important');
+      // Shorthand background di atas mereset background-clip; pasang lagi
+      // sesudahnya. Bubble baris-lebar harus tetap terpotong ke kotak
+      // visualnya (content-box), bubble biasa border-box seperti semula.
+      el.style.setProperty('background-clip', clip || 'border-box', 'important');
       el.style.setProperty('color', '#fff', 'important');
       el.style.setProperty('font-weight', '600', 'important');
       el.style.setProperty('font-family', bubbleFont, 'important');
       el.style.setProperty('text-shadow', '0 1px 3px rgba(0,0,0,0.45)', 'important');
-      el.style.setProperty('-webkit-backdrop-filter', 'blur(14px) saturate(1.35)', 'important');
-      el.style.setProperty('backdrop-filter', 'blur(14px) saturate(1.35)', 'important');
-      el.style.setProperty('box-shadow',
+      // backdrop-filter/box-shadow bekerja di kotak border elemen: untuk
+      // bubble baris-lebar itu berarti blur/bayangan selebar kontainer,
+      // jadi dimatikan; warna terpotongnya saja yang dipasang.
+      const filter = clip ? 'none' : 'blur(14px) saturate(1.35)';
+      el.style.setProperty('-webkit-backdrop-filter', filter, 'important');
+      el.style.setProperty('backdrop-filter', filter, 'important');
+      el.style.setProperty('box-shadow', clip ? 'none' :
         'inset 0 0 0 1px rgba(255,255,255,0.14), 0 4px 24px rgba(0,0,0,0.28)', 'important');
     };
 
@@ -354,7 +375,7 @@ const INSTALLER_JS: &str = r#"(() => {
         try {
           const st = root.node.querySelector ? root.node.querySelector('#' + STYLE_ID) : null;
           if (st && st.parentNode) st.parentNode.removeChild(st);
-          [ATTR, HIDE_ATTR, BUBBLE_ATTR, PSEUDO_ATTR].forEach((attr) => {
+          [ATTR, HIDE_ATTR, BUBBLE_ATTR, PSEUDO_ATTR, CLIP_ATTR].forEach((attr) => {
             root.node.querySelectorAll('[' + attr + ']').forEach((el) => {
               if (attr === BUBBLE_ATTR) restoreInline(el);
               el.removeAttribute(attr);
@@ -414,6 +435,63 @@ const INSTALLER_JS: &str = r#"(() => {
       return chromeSized;
     };
 
+    // Kotak visual bubble bisa lebih sempit dari rect elemennya: baris
+    // pesan selebar kontainer yang background-nya terpotong padding
+    // (background-clip: content-box), clip-path inset, atau padding
+    // horizontal besar. Diagnostik diag1 di app asli: scan 1309, mark 1,
+    // hanya 2 elemen opak-beradius ditolak dan dua-duanya 'lebar' — bubble
+    // visual yang terlihat tidak punya elemen anak opak-beradius lain,
+    // jadi bubble itu sendiri adalah elemen lebar tersebut. Lebar yang
+    // dinilai harus lebar visualnya, dan gaya tema dipasang terpotong
+    // dengan cara yang sama (CLIP_ATTR/background-clip content-box).
+    const visualBox = (rect, cs, vw) => {
+      const px = (v) => parseFloat(v || '0') || 0;
+      const padL = px(cs.paddingLeft), padR = px(cs.paddingRight);
+      const padT = px(cs.paddingTop), padB = px(cs.paddingBottom);
+      const borL = px(cs.borderLeftWidth), borR = px(cs.borderRightWidth);
+      const borT = px(cs.borderTopWidth), borB = px(cs.borderBottomWidth);
+      let insetL = 0, insetR = 0, insetT = 0, insetB = 0;
+      let clip = '';
+      const bgClip = (cs.backgroundClip || '').split(',')[0].trim();
+      if (bgClip === 'content-box') {
+        insetL = padL + borL; insetR = padR + borR;
+        insetT = padT + borT; insetB = padB + borB;
+        clip = 'content-box';
+      } else if (bgClip === 'padding-box') {
+        insetL = borL; insetR = borR; insetT = borT; insetB = borB;
+        clip = 'padding-box';
+      }
+      const clipPath = cs.clipPath || '';
+      const insetMatch = clipPath.match(/^inset\(([^)]+)\)/);
+      if (insetMatch) {
+        const parts = insetMatch[1].split(/\s+round\s+/)[0].trim().split(/\s+/);
+        const val = (token, basis) => token.endsWith('%')
+          ? parseFloat(token) / 100 * basis : parseFloat(token) || 0;
+        const t = val(parts[0], rect.height);
+        const r = val(parts.length > 1 ? parts[1] : parts[0], rect.width);
+        const b = val(parts.length > 2 ? parts[2] : parts[0], rect.height);
+        const l = val(parts.length > 3 ? parts[3] : (parts.length > 1 ? parts[1] : parts[0]), rect.width);
+        insetL = Math.max(insetL, l); insetR = Math.max(insetR, r);
+        insetT = Math.max(insetT, t); insetB = Math.max(insetB, b);
+        if (l + r > 0) clip = clip || 'content-box';
+      }
+      let width = rect.width - insetL - insetR;
+      let height = rect.height - insetT - insetB;
+      // Baris terlalu lebar tanpa clip eksplisit, tapi padding horizontal
+      // besar menyisakan kotak konten selebar bubble: background aslinya
+      // pasti terpotong dengan cara lain (gradien/clip), jadi nilai dan
+      // gaya tema sama-sama memakai kotak kontennya.
+      if (!clip && rect.width > vw * 0.97 && padL + padR >= vw * 0.08) {
+        const contentWidth = rect.width - padL - padR - borL - borR;
+        if (contentWidth >= 48 && contentWidth <= vw * 0.92) {
+          width = contentWidth;
+          height = rect.height - padT - padB - borT - borB;
+          clip = 'content-box';
+        }
+      }
+      return { width, height, clip };
+    };
+
     // Bubble pesan: kotak membulat berisi teks, lebar sebagian layar.
     // Bubble asli Muse hampir selalu mengandung tombol aksi kecil, tautan,
     // atau lampiran media, jadi keberadaan button/a TIDAK boleh menggugurkan
@@ -425,9 +503,16 @@ const INSTALLER_JS: &str = r#"(() => {
     // beradius ditolak, supaya penyebab bubble asli lolos terlihat dari
     // screenshot, bukan ditebak.
     const isBubbleLike = (el, rect, cs, vw, vh, gcs) => {
-      let opaque = isOpaqueBg(cs) || el.hasAttribute(BUBBLE_ATTR);
       let radius = maxRadius(cs);
+      // Elemen yang sempat ditandai backdrop tampak transparan karena
+      // tanda itu sendiri; bila beradius dan berisi teks, nilai opak
+      // lagi supaya scan berikutnya bisa memulihkannya jadi bubble
+      // (tanda backdrop-nya lalu dicabut fase backdrop).
+      let opaque = isOpaqueBg(cs) || el.hasAttribute(BUBBLE_ATTR) ||
+        (el.hasAttribute(ATTR) && radius >= 6 &&
+          (el.textContent || '').trim().length >= 2);
       let pseudoBg = false;
+      let pseudoInsetX = 0;
       if ((!opaque || radius < 6) && rect.width >= 24 && rect.height >= 16) {
         for (const pseudo of ['::before', '::after']) {
           const pcs = gcs(el, pseudo);
@@ -435,13 +520,30 @@ const INSTALLER_JS: &str = r#"(() => {
             pseudoBg = true;
             opaque = true;
             radius = Math.max(radius, maxRadius(pcs));
+            // Pseudo-element bubble bisa di-inset dari baris lebar
+            // (left/right besar): lebar visualnya rect dikurangi inset.
+            const pl = parseFloat(pcs.left || '0') || 0;
+            const pr = parseFloat(pcs.right || '0') || 0;
+            if (pl + pr > 0) pseudoInsetX = pl + pr;
             break;
           }
         }
       }
-      const verdict = (ok, reason) => ({ ok, reason, opaque, radius, pseudoBg });
-      if (rect.width < 48 || rect.width > vw * 0.97) return verdict(false, 'lebar');
-      if (rect.height < 24 || rect.height > vh * 2) return verdict(false, 'tinggi');
+      const visual = visualBox(rect, cs, vw);
+      if (pseudoBg && pseudoInsetX > 0 && rect.width - pseudoInsetX < visual.width) {
+        visual.width = rect.width - pseudoInsetX;
+        visual.clip = visual.clip || 'content-box';
+      }
+      const verdict = (ok, reason) => ({ ok, reason, opaque, radius, pseudoBg,
+        visualWidth: visual.width, visualHeight: visual.height, clip: visual.clip });
+      // Kotak konten bubble terpotong bisa lebih kecil dari bubble utuh
+      // (teks pendek satu baris), jadi ambang minimumnya lebih rendah.
+      if (visual.width < (visual.clip ? 24 : 48) || visual.width > vw * 0.97) {
+        return verdict(false, 'lebar');
+      }
+      if (visual.height < (visual.clip ? 16 : 24) || rect.height > vh * 2) {
+        return verdict(false, 'tinggi');
+      }
       // Bubble yang sebagian tergeser ke bawah header tetap bubble;
       // yang gugur hanya yang seluruhnya di zona header.
       if (rect.bottom < 48) return verdict(false, 'zona-header');
@@ -474,10 +576,11 @@ const INSTALLER_JS: &str = r#"(() => {
         const label = (btn.textContent || '').trim();
         if (label.length < 2) return;
         const br = btn.getBoundingClientRect();
-        if (br.width >= rect.width * 0.7) stackedLabelled += 1;
+        if (br.width >= visual.width * 0.7) stackedLabelled += 1;
       });
       if (stackedLabelled >= 3) return verdict(false, 'popup-opsi');
       el.__maamPseudoBg = pseudoBg;
+      el.__maamVisualClip = visual.clip;
       return verdict(true, null);
     };
 
@@ -492,6 +595,7 @@ const INSTALLER_JS: &str = r#"(() => {
       const view = root.doc.defaultView || window;
       const vw = view.innerWidth || window.innerWidth || 1000;
       const vh = view.innerHeight || window.innerHeight || 700;
+      if (diagStats && root.top) diagStats.vw = vw;
       // getComputedStyle harus milik view pemilik elemen (iframe).
       const gcs = view.getComputedStyle.bind(view);
       ensureStyleIn(root);
@@ -519,12 +623,16 @@ const INSTALLER_JS: &str = r#"(() => {
           if (!cs || cs.display === 'none' || cs.visibility === 'hidden') continue;
           const verdict = isBubbleLike(el, rect, cs, vw, vh, gcs);
           if (verdict.ok) {
-            bubbleCandidates.push({ el, area: rect.width * rect.height,
+            bubbleCandidates.push({ el,
+              area: verdict.visualWidth * verdict.visualHeight,
+              rectWidth: rect.width, vw,
+              visualWidth: verdict.visualWidth,
+              textLen: (el.textContent || '').trim().length,
               opaque: verdict.opaque, radius: verdict.radius });
           } else if (verdict.opaque && verdict.radius >= 6) {
             // Inilah kolam yang seharusnya berisi bubble asli Muse:
             // opak + beradius tapi ditolak. Alasannya yang dicari.
-            diagReason(verdict.reason);
+            diagReason(verdict.reason, rect);
           }
         } catch (e) {
           if (diagStats) diagStats.errors += 1;
@@ -537,10 +645,30 @@ const INSTALLER_JS: &str = r#"(() => {
         bubbleSet.forEach((chosen) => {
           if (chosen.contains(cand.el)) insideChosenBubble = true;
         });
-        if (!insideChosenBubble) bubbleSet.add(cand.el);
-        else if (cand.opaque && cand.radius >= 6) diagReason('di-dalam-bubble');
+        if (insideChosenBubble) {
+          if (cand.opaque && cand.radius >= 6) diagReason('di-dalam-bubble');
+          continue;
+        }
+        // Pembungkus lebar tidak boleh merebut tanda dari bubble visual
+        // di dalamnya: bila kandidat anak memuat hampir semua teks
+        // pembungkus dan jauh lebih sempit, anak itulah bubble-nya.
+        // Lampiran media/kartu kecil tidak memuat teks pesan, jadi tidak
+        // bisa merebut tanda dari bubble induknya dengan aturan ini.
+        const superseded = bubbleCandidates.some((inner) =>
+          inner !== cand && cand.el.contains(inner.el) &&
+          inner.textLen >= cand.textLen * 0.6 &&
+          inner.area < cand.area * 0.85 &&
+          (cand.rectWidth > cand.vw * 0.9 || cand.area > inner.area * 1.6));
+        if (!superseded) bubbleSet.add(cand.el);
       }
-      if (diagStats) diagStats.marked += bubbleSet.size;
+      if (diagStats) {
+        diagStats.marked += bubbleSet.size;
+        bubbleCandidates.forEach((cand) => {
+          if (bubbleSet.has(cand.el) && diagStats.markedWidths.length < 4) {
+            diagStats.markedWidths.push(Math.round(cand.visualWidth));
+          }
+        });
+      }
 
       // Terapkan tanda bubble segera, sebelum scan backdrop: kegagalan di
       // fase backdrop tidak boleh membatalkan penandaan bubble.
@@ -549,12 +677,15 @@ const INSTALLER_JS: &str = r#"(() => {
           restoreInline(el);
           el.removeAttribute(BUBBLE_ATTR);
           el.removeAttribute(PSEUDO_ATTR);
+          el.removeAttribute(CLIP_ATTR);
         }
       });
       bubbleSet.forEach((el) => {
         el.setAttribute(BUBBLE_ATTR, '1');
         if (el.__maamPseudoBg) el.setAttribute(PSEUDO_ATTR, '1');
         else el.removeAttribute(PSEUDO_ATTR);
+        if (el.__maamVisualClip) el.setAttribute(CLIP_ATTR, '1');
+        else el.removeAttribute(CLIP_ATTR);
         applyInlineBubble(el);
       });
 
@@ -588,6 +719,10 @@ const INSTALLER_JS: &str = r#"(() => {
             continue;
           }
           if (hasDirectText(el)) continue;
+          // Kotak beradius berisi teks adalah bubble/kartu, bukan
+          // backdrop chrome: menandainya transparan membuat bubble
+          // hilang dan scan berikutnya menolaknya sebagai transparan.
+          if (maxRadius(cs) >= 6 && (el.innerText || '').trim().length >= 2) continue;
           if (isEdgeBand && !isFullScreen &&
               (el.innerText || '').trim().length > 120) continue;
           // Elemen yang sudah ditandai tampak transparan karena tanda itu
@@ -626,7 +761,10 @@ const INSTALLER_JS: &str = r#"(() => {
         diagStats.iframeSame + '/' + diagStats.iframeCross + ' (sama/cross)\n' +
         'opak-radius ditolak ' + diagStats.opaqueRoundedRejected +
         (diagStats.errors ? ' · error ' + diagStats.errors : '') + '\n' +
-        (topReasons || 'tanpa penolakan');
+        (topReasons || 'tanpa penolakan') + '\n' +
+        'vw ' + diagStats.vw + ' · tolakW ' +
+        (diagStats.rejectedWidths.join(',') || '-') + ' · markW ' +
+        (diagStats.markedWidths.join(',') || '-');
       let box = document.getElementById(DIAG_ID);
       if (!box) {
         box = document.createElement('div');
@@ -772,7 +910,7 @@ mod tests {
     assert!(js.contains("__maamInlineBg"));
     // Overlay diagnostik sementara harus ada di build ini.
     assert!(js.contains("MAAM-"));
-    assert!(js.contains("diag1"));
+    assert!(js.contains("diag2"));
     assert!(js.contains("__maam_diag"));
   }
 
