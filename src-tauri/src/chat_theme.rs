@@ -107,11 +107,16 @@ const INSTALLER_JS: &str = r#"(() => {
   const PSEUDO_ATTR = 'data-maam-chat-bubble-pseudo';
   const CLIP_ATTR = 'data-maam-chat-bubble-clip';
   const FALLBACK_CLASS = '__maam-chat-theme-fallback';
-  // DIAGNOSTIK SEMENTARA (build diag2): overlay kecil pojok kanan bawah
-  // menampilkan statistik scan terakhir, karena bubble asli Muse tetap
-  // tidak kena Varian D dan heuristik tidak boleh ditebak lagi. Cabut
-  // blok DIAG ini (dan penghitungnya) setelah penyebabnya ketemu.
-  const DIAG_VERSION = 'diag2';
+  // DIAGNOSTIK SEMENTARA (build diag3): overlay kecil pojok kanan bawah
+  // menampilkan statistik scan terakhir + sensus elemen teks panjang,
+  // karena bubble asli Muse tetap tidak kena Varian D dan heuristik
+  // tidak boleh ditebak lagi. Hasil diag2 di app asli: scan 1307,
+  // mark 2 (112/64px), opak-radius ditolak 2 dan dua-duanya elemen
+  // kecil 44/40px — bubble visual ~620px tidak masuk kolam opak-radius
+  // sama sekali, jadi sensus harus melaporkan elemen teksnya langsung:
+  // tag, ukuran, radius, kategori background, clip, dan alasan persis
+  // kenapa tidak ter-mark. Cabut blok DIAG ini setelah penyebabnya ketemu.
+  const DIAG_VERSION = 'diag3';
   const DIAG_ID = '__maam_diag';
   let diagStats = null;
   let diagCounting = false;
@@ -119,6 +124,7 @@ const INSTALLER_JS: &str = r#"(() => {
     scanned: 0, marked: 0, roots: 0, shadow: 0,
     iframeSame: 0, iframeCross: 0, opaqueRoundedRejected: 0,
     reasons: {}, errors: 0, vw: 0, rejectedWidths: [], markedWidths: [],
+    census: [],
   });
   const diagReason = (reason, rect) => {
     if (!diagStats) return;
@@ -394,17 +400,53 @@ const INSTALLER_JS: &str = r#"(() => {
       removeDiag();
     };
 
-    const isOpaqueBg = (cs) => {
-      if (!cs) return false;
-      if (cs.backgroundImage && cs.backgroundImage !== 'none') return true;
-      const m = (cs.backgroundColor || '').match(/rgba?\(\s*[\d.]+[,\s]+[\d.]+[,\s]+[\d.]+(?:[,/\s]+([\d.]+%?))?\s*\)/i);
-      if (m) {
-        let a = 1;
-        if (m[1] !== undefined) a = m[1].endsWith('%') ? parseFloat(m[1]) / 100 : parseFloat(m[1]);
-        return a > 0.12;
-      }
-      return /(oklch|oklab|lab|lch|color)\(/.test(cs.backgroundColor || '');
+    // Kategori + alpha background terhitung. Bubble bisa dicat gradien
+    // atau gambar (bukan warna polos), dan warna modern ter-serialisasi
+    // sebagai oklch()/color(srgb ... / alpha): semuanya harus terbaca
+    // opak bila alpha-nya cukup, dan gradien yang semua stop-nya
+    // transparan tidak boleh dihitung opak.
+    const parseAlphaToken = (token) => {
+      if (token === undefined || token === null) return 1;
+      const t = String(token).trim();
+      if (!t) return 1;
+      return t.endsWith('%') ? parseFloat(t) / 100 : parseFloat(t);
     };
+    const colorAlpha = (color) => {
+      const c = (color || '').trim().toLowerCase();
+      if (!c || c === 'transparent') return 0;
+      const slash = c.match(/\/\s*([\d.]+%?)\s*\)/);
+      if (slash) return parseAlphaToken(slash[1]);
+      const comma = c.match(/^(?:rgba|hsla)\(([^)]+)\)/);
+      if (comma) {
+        const parts = comma[1].split(',');
+        if (parts.length >= 4) return parseAlphaToken(parts[3]);
+      }
+      return 1;
+    };
+    const bgInfo = (cs) => {
+      if (!cs) return { cat: 'transp', alpha: 0, opaque: false };
+      const image = (cs.backgroundImage || '').trim();
+      if (image && image !== 'none') {
+        if (/url\(/i.test(image)) return { cat: 'gambar', alpha: 1, opaque: true };
+        if (/gradient\(/i.test(image)) {
+          // Alpha tiap stop warna di gradien; stop tanpa alpha = opak.
+          const stops = image.match(/(?:rgba?|hsla?|oklch|oklab|lab|lch|color)\([^)]+\)/gi) || [];
+          let maxAlpha = stops.length ? 0 : 1;
+          stops.forEach((stop) => {
+            maxAlpha = Math.max(maxAlpha, colorAlpha(stop));
+          });
+          return { cat: 'gradien', alpha: maxAlpha, opaque: maxAlpha > 0.12 };
+        }
+        return { cat: 'gambar', alpha: 1, opaque: true };
+      }
+      const alpha = colorAlpha(cs.backgroundColor || '');
+      return {
+        cat: alpha > 0 ? 'warna' : 'transp',
+        alpha,
+        opaque: alpha > 0.12,
+      };
+    };
+    const isOpaqueBg = (cs) => bgInfo(cs).opaque;
 
     const hasDirectText = (el) => {
       for (let n = el.firstChild; n; n = n.nextSibling) {
@@ -413,11 +455,46 @@ const INSTALLER_JS: &str = r#"(() => {
       return false;
     };
 
-    const maxRadius = (cs) => Math.max(
-      parseFloat(cs.borderTopLeftRadius || '0') || 0,
-      parseFloat(cs.borderTopRightRadius || '0') || 0,
-      parseFloat(cs.borderBottomLeftRadius || '0') || 0,
-      parseFloat(cs.borderBottomRightRadius || '0') || 0);
+    // Radius bisa persen (relatif lebar elemen) atau elips ("18px 12px"):
+    // parseFloat mentah membaca 3% sebagai 3px dan bubble gugur radius.
+    const radiusPx = (value, rect) => {
+      const first = String(value || '0').trim().split(/\s+/)[0] || '0';
+      const n = parseFloat(first) || 0;
+      if (first.endsWith('%') && rect) return n / 100 * rect.width;
+      return n;
+    };
+    const maxRadius = (cs, rect) => Math.max(
+      radiusPx(cs.borderTopLeftRadius, rect),
+      radiusPx(cs.borderTopRightRadius, rect),
+      radiusPx(cs.borderBottomLeftRadius, rect),
+      radiusPx(cs.borderBottomRightRadius, rect));
+    // Radius juga bisa datang dari clip-path: inset(0 round 18px).
+    const clipPathRadius = (cs, rect) => {
+      const m = (cs.clipPath || '').match(/round\s+([\d.]+%?)/i);
+      return m ? radiusPx(m[1], rect) : 0;
+    };
+    // Kotak opak persegi di dalam pembungkus membulat overflow-hidden:
+    // sudut visualnya dipotong pembungkus, jadi radius pembungkus yang
+    // berlaku. Tanpa ini bubble seperti itu gugur di cek radius dan
+    // tidak pernah masuk kolam opak-radius diagnostik.
+    const ancestorRadius = (el, gcs) => {
+      let node = el.parentElement;
+      for (let depth = 0; node && depth < 4; depth += 1) {
+        try {
+          const acs = gcs(node);
+          const ar = node.getBoundingClientRect();
+          const r = Math.max(maxRadius(acs, ar), clipPathRadius(acs, ar));
+          const clips = /hidden|clip|auto|scroll/.test(
+            (acs.overflow || '') + ' ' + (acs.overflowX || '') + ' ' + (acs.overflowY || ''));
+          if (r >= 6 && (clips || Math.abs(ar.width - el.getBoundingClientRect().width) <= ar.width * 0.15)) {
+            return r;
+          }
+        } catch (e) { /* lanjut ke ancestor berikutnya */ }
+        node = node.parentElement ||
+          (node.getRootNode && node.getRootNode().host) || null;
+      }
+      return 0;
+    };
 
     // Zona eksklusi (header/nav/aside/form) hanya berlaku bila ancestor-nya
     // memang chrome aplikasi: bar sempit di tepi atau sidebar ramping.
@@ -503,7 +580,7 @@ const INSTALLER_JS: &str = r#"(() => {
     // beradius ditolak, supaya penyebab bubble asli lolos terlihat dari
     // screenshot, bukan ditebak.
     const isBubbleLike = (el, rect, cs, vw, vh, gcs) => {
-      let radius = maxRadius(cs);
+      let radius = Math.max(maxRadius(cs, rect), clipPathRadius(cs, rect));
       // Elemen yang sempat ditandai backdrop tampak transparan karena
       // tanda itu sendiri; bila beradius dan berisi teks, nilai opak
       // lagi supaya scan berikutnya bisa memulihkannya jadi bubble
@@ -519,7 +596,7 @@ const INSTALLER_JS: &str = r#"(() => {
           if (pcs && isOpaqueBg(pcs)) {
             pseudoBg = true;
             opaque = true;
-            radius = Math.max(radius, maxRadius(pcs));
+            radius = Math.max(radius, maxRadius(pcs, rect), clipPathRadius(pcs, rect));
             // Pseudo-element bubble bisa di-inset dari baris lebar
             // (left/right besar): lebar visualnya rect dikurangi inset.
             const pl = parseFloat(pcs.left || '0') || 0;
@@ -528,6 +605,9 @@ const INSTALLER_JS: &str = r#"(() => {
             break;
           }
         }
+      }
+      if (opaque && radius < 6) {
+        radius = Math.max(radius, ancestorRadius(el, gcs));
       }
       const visual = visualBox(rect, cs, vw);
       if (pseudoBg && pseudoInsetX > 0 && rect.width - pseudoInsetX < visual.width) {
@@ -613,15 +693,28 @@ const INSTALLER_JS: &str = r#"(() => {
         try {
           if (!el || el.nodeType !== 1 || el.id === DIAG_ID) continue;
           if (diagStats) diagStats.scanned += 1;
-          if (NON_BUBBLE_TAGS.has(el.tagName)) continue;
+          if (NON_BUBBLE_TAGS.has(el.tagName)) {
+            el.__maamDiagReason = 'saring-tag';
+            continue;
+          }
           const role = el.getAttribute && el.getAttribute('role');
           if (role === 'button' || role === 'link' || role === 'tab' ||
-              role === 'menuitem' || role === 'option') continue;
+              role === 'menuitem' || role === 'option') {
+            el.__maamDiagReason = 'saring-role';
+            continue;
+          }
           const rect = el.getBoundingClientRect();
-          if (!rect || rect.width <= 0 || rect.height <= 0) continue;
+          if (!rect || rect.width <= 0 || rect.height <= 0) {
+            el.__maamDiagReason = 'rect0';
+            continue;
+          }
           const cs = gcs(el);
-          if (!cs || cs.display === 'none' || cs.visibility === 'hidden') continue;
+          if (!cs || cs.display === 'none' || cs.visibility === 'hidden') {
+            el.__maamDiagReason = 'sembunyi';
+            continue;
+          }
           const verdict = isBubbleLike(el, rect, cs, vw, vh, gcs);
+          el.__maamDiagReason = verdict.ok ? 'ok' : verdict.reason;
           if (verdict.ok) {
             bubbleCandidates.push({ el,
               area: verdict.visualWidth * verdict.visualHeight,
@@ -689,6 +782,99 @@ const INSTALLER_JS: &str = r#"(() => {
         applyInlineBubble(el);
       });
 
+      // Sensus diag3: elemen teks panjang terkecil (isi pesan) + ancestor
+      // menarik terdekatnya. Bubble asli tidak masuk kolam opak-radius
+      // di diag2, jadi overlay harus menyebut elemennya langsung.
+      if (diagStats) {
+        try {
+          const describe = (node) => {
+            const r = node.getBoundingClientRect();
+            const ncs = gcs(node);
+            const info = bgInfo(ncs);
+            const rad = Math.round(Math.max(
+              maxRadius(ncs, r), clipPathRadius(ncs, r)));
+            const role = node.getAttribute && node.getAttribute('role');
+            const clipShort = ((ncs.backgroundClip || 'border-box')
+              .split(',')[0].trim().replace('-box', ''));
+            const reason = bubbleSet.has(node) ? 'MARK'
+              : (node.__maamDiagReason === 'ok' ? 'ok-kalah'
+                : (node.__maamDiagReason || '?'));
+            return node.tagName + (role ? '[' + role + ']' : '') + ' ' +
+              Math.round(r.width) + 'x' + Math.round(r.height) +
+              ' r' + rad + ' bg:' + info.cat +
+              (info.alpha < 0.99 ? ' a' + info.alpha.toFixed(2) : '') +
+              ' clip:' + clipShort +
+              (ncs.clipPath && ncs.clipPath !== 'none' ? ' cp:ya' : '') +
+              ' -> ' + reason;
+          };
+          const seeds = [];
+          for (let i = 0; i < bubbleEls.length; i += 1) {
+            const el = bubbleEls[i];
+            if (!el || el.nodeType !== 1 || el.id === DIAG_ID) continue;
+            // Popup/dialog/composer bukan isi pesan; sensus jangan
+            // tercemar elemen itu (bubble tidak hidup di dalamnya).
+            if (el.closest('[role="dialog"], [aria-modal="true"],' +
+                ' [role="menu"], [role="listbox"]')) continue;
+            if (el.querySelector('input, textarea, [contenteditable="true"]')) continue;
+            const text = (el.textContent || '').trim();
+            if (text.length < 60) continue;
+            const rect = el.getBoundingClientRect();
+            if (!rect || rect.width < 180 || rect.height < 20 ||
+                rect.height > vh) continue;
+            const cs = gcs(el);
+            if (!cs || cs.display === 'none' || cs.visibility === 'hidden') continue;
+            // Elemen terkecil yang memuat teksnya: anak yang memuat
+            // hampir semua teks adalah wadah pesan yang sebenarnya.
+            let hasInner = false;
+            for (let c = 0; c < el.children.length; c += 1) {
+              const child = el.children[c];
+              const childText = (child.textContent || '').trim();
+              if (childText.length >= text.length * 0.85 &&
+                  child.getBoundingClientRect().width >= 180) {
+                hasInner = true;
+                break;
+              }
+            }
+            if (!hasInner) {
+              seeds.push({ el, textLen: text.length,
+                key: text.slice(0, 40) + '|' + text.slice(-24) });
+            }
+          }
+          // Seed yang belum ter-mark (dirinya/ancestor menariknya)
+          // didahulukan: itulah bubble yang gagal, bukan yang berhasil.
+          for (const seed of seeds) {
+            seed.ancestor = null;
+            let node = seed.el.parentElement ||
+              (seed.el.getRootNode && seed.el.getRootNode().host) || null;
+            for (let depth = 0; node && depth < 8; depth += 1) {
+              if (node.tagName === 'BODY' || node.tagName === 'HTML') break;
+              const acs = gcs(node);
+              const ar = node.getBoundingClientRect();
+              const interesting = bgInfo(acs).opaque ||
+                Math.max(maxRadius(acs, ar), clipPathRadius(acs, ar)) >= 6 ||
+                bubbleSet.has(node) ||
+                (node.__maamDiagReason || '').startsWith('saring');
+              if (interesting) { seed.ancestor = node; break; }
+              node = node.parentElement ||
+                (node.getRootNode && node.getRootNode().host) || null;
+            }
+            seed.marked = bubbleSet.has(seed.el) ||
+              (seed.ancestor && bubbleSet.has(seed.ancestor));
+          }
+          seeds.sort((a, b) =>
+            (a.marked === b.marked ? b.textLen - a.textLen : (a.marked ? 1 : -1)));
+          const seenKeys = new Set();
+          for (const seed of seeds) {
+            if (diagStats.census.length >= 2) break;
+            if (seenKeys.has(seed.key)) continue;
+            seenKeys.add(seed.key);
+            const lines = ['c' + (diagStats.census.length + 1) + ' ' + describe(seed.el)];
+            if (seed.ancestor) lines.push('  ^ ' + describe(seed.ancestor));
+            diagStats.census.push(lines.join('\n'));
+          }
+        } catch (e) { diagStats.errors += 1; }
+      }
+
       // 2) Backdrop fullscreen/edge-band opak -> transparan, wallpaper
       // bawaan Muse -> disembunyikan. Elemen berisi banyak teks pesan
       // (selain kontainer fullscreen utama) tidak disentuh.
@@ -722,7 +908,7 @@ const INSTALLER_JS: &str = r#"(() => {
           // Kotak beradius berisi teks adalah bubble/kartu, bukan
           // backdrop chrome: menandainya transparan membuat bubble
           // hilang dan scan berikutnya menolaknya sebagai transparan.
-          if (maxRadius(cs) >= 6 && (el.innerText || '').trim().length >= 2) continue;
+          if (maxRadius(cs, rect) >= 6 && (el.innerText || '').trim().length >= 2) continue;
           if (isEdgeBand && !isFullScreen &&
               (el.innerText || '').trim().length > 120) continue;
           // Elemen yang sudah ditandai tampak transparan karena tanda itu
@@ -764,15 +950,16 @@ const INSTALLER_JS: &str = r#"(() => {
         (topReasons || 'tanpa penolakan') + '\n' +
         'vw ' + diagStats.vw + ' · tolakW ' +
         (diagStats.rejectedWidths.join(',') || '-') + ' · markW ' +
-        (diagStats.markedWidths.join(',') || '-');
+        (diagStats.markedWidths.join(',') || '-') +
+        (diagStats.census.length ? '\n' + diagStats.census.join('\n') : '\ncensus kosong');
       let box = document.getElementById(DIAG_ID);
       if (!box) {
         box = document.createElement('div');
         box.id = DIAG_ID;
         box.style.cssText = 'position:fixed;right:8px;bottom:8px;z-index:2147483647;' +
           'pointer-events:none;background:rgba(0,0,0,0.82);color:#7CFC9A;' +
-          'font:11px/1.5 ui-monospace,Consolas,monospace;padding:6px 8px;' +
-          'border-radius:8px;white-space:pre;max-width:300px;';
+          'font:10px/1.5 ui-monospace,Consolas,monospace;padding:6px 8px;' +
+          'border-radius:8px;white-space:pre;max-width:380px;';
         document.body.appendChild(box);
       }
       if (box.textContent !== text) box.textContent = text;
@@ -910,7 +1097,8 @@ mod tests {
     assert!(js.contains("__maamInlineBg"));
     // Overlay diagnostik sementara harus ada di build ini.
     assert!(js.contains("MAAM-"));
-    assert!(js.contains("diag2"));
+    assert!(js.contains("diag3"));
+    assert!(js.contains("census"));
     assert!(js.contains("__maam_diag"));
   }
 
