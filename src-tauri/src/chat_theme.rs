@@ -106,17 +106,18 @@ const INSTALLER_JS: &str = r#"(() => {
   const BUBBLE_ATTR = 'data-maam-chat-bubble';
   const PSEUDO_ATTR = 'data-maam-chat-bubble-pseudo';
   const CLIP_ATTR = 'data-maam-chat-bubble-clip';
+  const TEXT_ATTR = 'data-maam-chat-bubble-text';
   const FALLBACK_CLASS = '__maam-chat-theme-fallback';
-  // DIAGNOSTIK SEMENTARA (build diag3): overlay kecil pojok kanan bawah
-  // menampilkan statistik scan terakhir + sensus elemen teks panjang,
-  // karena bubble asli Muse tetap tidak kena Varian D dan heuristik
-  // tidak boleh ditebak lagi. Hasil diag2 di app asli: scan 1307,
-  // mark 2 (112/64px), opak-radius ditolak 2 dan dua-duanya elemen
-  // kecil 44/40px — bubble visual ~620px tidak masuk kolam opak-radius
-  // sama sekali, jadi sensus harus melaporkan elemen teksnya langsung:
-  // tag, ukuran, radius, kategori background, clip, dan alasan persis
-  // kenapa tidak ter-mark. Cabut blok DIAG ini setelah penyebabnya ketemu.
-  const DIAG_VERSION = 'diag3';
+  // DIAGNOSTIK SEMENTARA (build diag4): overlay kecil pojok kanan bawah
+  // menampilkan statistik scan terakhir + sensus elemen teks panjang.
+  // Hasil diag3 di app asli: elemen teks pesan (DIV 585x214) dan
+  // pembungkus terdekatnya (DIV 619x236) dua-duanya transparan radius 0,
+  // jadi background bubble visual digambar di tempat lain (ancestor
+  // lebih jauh/pseudo-element/sibling) dan pencarian background tidak
+  // akan pernah menemukannya. Build ini beralih ke deteksi text-first:
+  // pembungkus teks pesan ditandai dan digaya langsung. Cabut blok DIAG
+  // ini setelah Varian D terbukti di screenshot Fai.
+  const DIAG_VERSION = 'diag4';
   const DIAG_ID = '__maam_diag';
   let diagStats = null;
   let diagCounting = false;
@@ -124,7 +125,7 @@ const INSTALLER_JS: &str = r#"(() => {
     scanned: 0, marked: 0, roots: 0, shadow: 0,
     iframeSame: 0, iframeCross: 0, opaqueRoundedRejected: 0,
     reasons: {}, errors: 0, vw: 0, rejectedWidths: [], markedWidths: [],
-    census: [],
+    census: [], textMarked: 0,
   });
   const diagReason = (reason, rect) => {
     if (!diagStats) return;
@@ -148,7 +149,8 @@ const INSTALLER_JS: &str = r#"(() => {
     const savedInline = new WeakMap();
     const INLINE_PROPS = ['background', 'background-image', 'background-clip',
       'color', 'font-weight', 'font-family', 'text-shadow',
-      '-webkit-backdrop-filter', 'backdrop-filter', 'box-shadow'];
+      '-webkit-backdrop-filter', 'backdrop-filter', 'box-shadow',
+      'border-radius', 'padding'];
 
     const isMuseHost = () => {
       const host = (location.hostname || '').toLowerCase();
@@ -229,6 +231,9 @@ const INSTALLER_JS: &str = r#"(() => {
         BSEL + '[' + CLIP_ATTR + '="1"] { background-clip: content-box !important;' +
         ' -webkit-backdrop-filter: none !important; backdrop-filter: none !important;' +
         ' box-shadow: none !important; }' +
+        // Bubble text-first: pembungkus teks aslinya transparan radius 0
+        // (sensus diag3), jadi sudut membulatnya harus dari kita.
+        BSEL + '[' + TEXT_ATTR + '="1"] { border-radius: 18px !important; }' +
         // Background bubble yang digambar pseudo-element: matikan, warna
         // tema dipasang di elemennya sendiri.
         '[' + PSEUDO_ATTR + '="1"]::before, [' + PSEUDO_ATTR + '="1"]::after {' +
@@ -334,6 +339,8 @@ const INSTALLER_JS: &str = r#"(() => {
       });
       savedInline.delete(el);
       delete el.__maamInlineBg;
+      delete el.__maamTextFirst;
+      delete el.__maamTextPad;
     };
 
     // Gaya inline !important mengalahkan stylesheet !important Muse
@@ -343,7 +350,10 @@ const INSTALLER_JS: &str = r#"(() => {
       // Jangan tulis ulang gaya yang sama: mutasi atribut style memicu
       // observer dan scan berputar tanpa henti.
       const clip = el.__maamVisualClip || '';
-      const cacheKey = bubbleBgCss() + '|' + clip;
+      const textFirst = !!el.__maamTextFirst;
+      const textPad = textFirst && !!el.__maamTextPad;
+      const cacheKey = bubbleBgCss() + '|' + clip + '|' +
+        (textFirst ? 'text' : '') + (textPad ? '+pad' : '');
       if (el.__maamInlineBg === cacheKey) return;
       el.__maamInlineBg = cacheKey;
       if (!savedInline.has(el)) {
@@ -374,6 +384,21 @@ const INSTALLER_JS: &str = r#"(() => {
       el.style.setProperty('backdrop-filter', filter, 'important');
       el.style.setProperty('box-shadow', clip ? 'none' :
         'inset 0 0 0 1px rgba(255,255,255,0.14), 0 4px 24px rgba(0,0,0,0.28)', 'important');
+      // Bubble text-first membawa radius (dan padding bila teksnya
+      // menempel tepi pembungkus) sendiri; bubble jalur lama radius/
+      // padding aslinya tidak disentuh. Nilai asli yang tersimpan
+      // dipulihkan untuk properti yang tidak kita pasang, supaya
+      // peralihan jalur antar-scan tidak meninggalkan sisa gaya.
+      const saved = savedInline.get(el) || {};
+      const restoreProp = (prop) => {
+        const prev = saved[prop];
+        if (prev && prev.value) el.style.setProperty(prop, prev.value, prev.priority);
+        else el.style.removeProperty(prop);
+      };
+      if (textFirst) el.style.setProperty('border-radius', '18px', 'important');
+      else restoreProp('border-radius');
+      if (textPad) el.style.setProperty('padding', '10px 14px', 'important');
+      else restoreProp('padding');
     };
 
     const clearOverrides = () => {
@@ -381,7 +406,7 @@ const INSTALLER_JS: &str = r#"(() => {
         try {
           const st = root.node.querySelector ? root.node.querySelector('#' + STYLE_ID) : null;
           if (st && st.parentNode) st.parentNode.removeChild(st);
-          [ATTR, HIDE_ATTR, BUBBLE_ATTR, PSEUDO_ATTR, CLIP_ATTR].forEach((attr) => {
+          [ATTR, HIDE_ATTR, BUBBLE_ATTR, PSEUDO_ATTR, CLIP_ATTR, TEXT_ATTR].forEach((attr) => {
             root.node.querySelectorAll('[' + attr + ']').forEach((el) => {
               if (attr === BUBBLE_ATTR) restoreInline(el);
               el.removeAttribute(attr);
@@ -671,6 +696,170 @@ const INSTALLER_JS: &str = r#"(() => {
       'SCRIPT', 'STYLE', 'LINK', 'META', 'HEAD', 'HTML', 'BODY', 'BR', 'HR',
       'OPTION', 'PROGRESS', 'METER', 'AUDIO', 'SOURCE', 'TRACK', 'MAP', 'AREA']);
 
+    // Deteksi text-first (diag4): sensus diag3 membuktikan elemen teks
+    // pesan dan pembungkus terdekatnya transparan radius 0 — background
+    // bubble visual digambar di ancestor jauh/pseudo-element/sibling,
+    // jadi mencarinya dari background tidak akan ketemu. Jalur ini
+    // menandai pembungkus teks pesannya langsung dan memasang gaya
+    // Varian D (termasuk radius/padding sendiri) apa pun background
+    // aslinya. Benih = elemen terkecil yang teksnya kebanyakan teks
+    // langsung/paragraf (bukan kontainer daftar chat yang anak-anaknya
+    // baris pesan), lalu naik ke pembungkus terluar yang masih seukuran
+    // pesan itu (teks tidak membengkak, lebar tidak melompat).
+    const textFirstCandidates = (els, vw, vh, gcs) => {
+      const textOf = (el) => (el.textContent || '').trim();
+      const carrierRatio = (el, total) => {
+        if (!total) return 0;
+        let carried = 0;
+        for (let n = el.firstChild; n; n = n.nextSibling) {
+          if (n.nodeType === 3) carried += (n.textContent || '').trim().length;
+          else if (n.nodeType === 1 &&
+              /^(P|H[1-6]|LI|BLOCKQUOTE|PRE|SPAN|STRONG|EM|CODE)$/.test(n.tagName)) {
+            carried += textOf(n).length;
+          }
+        }
+        return carried / total;
+      };
+      const parentOf = (el) => el.parentElement ||
+        (el.getRootNode && el.getRootNode().host) || null;
+      const seeds = [];
+      for (let i = 0; i < els.length; i += 1) {
+        const el = els[i];
+        try {
+          if (!el || el.nodeType !== 1 || el.id === DIAG_ID) continue;
+          if (NON_BUBBLE_TAGS.has(el.tagName)) continue;
+          const role = el.getAttribute && el.getAttribute('role');
+          if (role === 'button' || role === 'link' || role === 'tab' ||
+              role === 'menuitem' || role === 'option') continue;
+          if (el.closest('button, a, [role="button"], [role="link"],' +
+              ' [role="dialog"], [aria-modal="true"], [role="menu"],' +
+              ' [role="listbox"], form, [contenteditable="true"]')) continue;
+          if (el.querySelector('input, textarea, select,' +
+              ' [contenteditable="true"], [role="option"], [role="menuitem"]')) continue;
+          const text = textOf(el);
+          if (text.length < 2) continue;
+          const rect = el.getBoundingClientRect();
+          if (!rect || rect.width < 36 || rect.width > vw * 0.97 ||
+              rect.height < 14 || rect.height > vh * 2.5 ||
+              rect.bottom < 48) continue;
+          const cs = gcs(el);
+          if (!cs || cs.display === 'none' || cs.visibility === 'hidden') continue;
+          if (inExcludedZone(el, vw, vh)) continue;
+          // Benih teks pendek (bubble user) harus polos: chip saran/
+          // tombol berlabel bukan pesan. Benih panjang boleh berisi
+          // tombol aksi/media seperti bubble asli.
+          if (text.length < 60 &&
+              (rect.height > 100 || rect.width > vw * 0.75 ||
+               el.querySelector('button, a, [role="button"]'))) continue;
+          if (carrierRatio(el, text.length) < 0.6) continue;
+          // Terkecil yang memuat teksnya: anak yang memuat hampir semua
+          // teks adalah benih yang sebenarnya.
+          let hasInner = false;
+          for (let c = 0; c < el.children.length; c += 1) {
+            const child = el.children[c];
+            if (textOf(child).length >= text.length * 0.85 &&
+                child.getBoundingClientRect().width >= 36) {
+              hasInner = true;
+              break;
+            }
+          }
+          if (!hasInner) seeds.push({ el, rect, textLen: text.length });
+        } catch (e) { if (diagStats) diagStats.errors += 1; }
+      }
+      // Naik ke pembungkus pesan: berhenti sebelum ancestor yang memuat
+      // pesan lain (teks membengkak), melebar jadi kontainer, atau masuk
+      // zona chrome/form. Inilah yang memilih DIV 619 dari sensus diag3,
+      // bukan baris/kontainer daftar chat di atasnya.
+      const wrapSeed = (seed) => {
+        let best = seed.el;
+        let bestRect = seed.rect;
+        let node = parentOf(seed.el);
+        for (let depth = 0; node && depth < 6; depth += 1) {
+          if (node.tagName === 'BODY' || node.tagName === 'HTML') break;
+          const rect = node.getBoundingClientRect();
+          const textLen = textOf(node).length;
+          if (!rect || rect.width > vw * 0.97 || rect.height > vh * 2.5) break;
+          if (textLen > seed.textLen * 1.35 + 60) break;
+          // Pembungkus bubble hanya sedikit lebih besar dari teksnya
+          // (sensus: 585 -> 619). Ancestor yang jauh lebih lebar/tinggi
+          // adalah baris/kontainer daftar, bukan bubble.
+          if (rect.width > seed.rect.width + 72) break;
+          if (rect.height > seed.rect.height + 72) break;
+          if (inExcludedZone(node, vw, vh)) break;
+          if (node.querySelector('input, textarea, select,' +
+              ' [contenteditable="true"], [role="option"], [role="menuitem"]')) break;
+          // Pembungkus yang sudah memberi inset cukup dan ancestor
+          // berikutnya seukuran persis: berhenti di pembungkus terdalam,
+          // jangan naik ke baris/kontainer seukuran bubble.
+          if (best !== seed.el && bestRect.width >= seed.rect.width + 16 &&
+              rect.width <= bestRect.width + 4 &&
+              rect.height <= bestRect.height + 4) break;
+          best = node;
+          bestRect = rect;
+          node = parentOf(node);
+        }
+        return best;
+      };
+      let candidates = seeds.map((seed) => {
+        const el = wrapSeed(seed);
+        return { el, rect: el.getBoundingClientRect(),
+          seedRects: [seed.rect], textLen: textOf(el).length };
+      });
+      // Dedupe pembungkus yang sama (beberapa paragraf satu pesan).
+      const byEl = new Map();
+      candidates.forEach((cand) => {
+        const prev = byEl.get(cand.el);
+        if (prev) prev.seedRects.push(...cand.seedRects);
+        else byEl.set(cand.el, cand);
+      });
+      candidates = [...byEl.values()];
+      // Kandidat di dalam kandidat lain (chip di dalam bubble panjang)
+      // bukan bubble terpisah.
+      candidates = candidates.filter((cand) => !candidates.some((other) =>
+        other !== cand && other.el.contains(cand.el)));
+      // Paragraf bertumpuk selebar sama (c1+c2 sensus diag3 adalah satu
+      // bubble visual) digabung ke ancestor bersama supaya tidak ada
+      // jahitan radius di tengah bubble.
+      const lca = (a, b) => {
+        const chain = new Set();
+        for (let n = a; n; n = parentOf(n)) chain.add(n);
+        for (let n = b; n; n = parentOf(n)) if (chain.has(n)) return n;
+        return null;
+      };
+      let merged = true;
+      while (merged) {
+        merged = false;
+        candidates.sort((a, b) => a.rect.top - b.rect.top);
+        outer:
+        for (let i = 0; i < candidates.length; i += 1) {
+          for (let j = i + 1; j < candidates.length; j += 1) {
+            const a = candidates[i], b = candidates[j];
+            const gap = b.rect.top - a.rect.bottom;
+            if (Math.abs(a.rect.left - b.rect.left) > 8 ||
+                Math.abs(a.rect.width - b.rect.width) > 8 ||
+                gap < -6 || gap > 28) continue;
+            const common = lca(a.el, b.el);
+            if (!common || common.tagName === 'BODY' || common.tagName === 'HTML') continue;
+            const cr = common.getBoundingClientRect();
+            if (cr.width > Math.max(a.rect.width, b.rect.width) + 28) continue;
+            if (cr.height > a.rect.height + b.rect.height + gap + 56) continue;
+            if (textOf(common).length > (a.textLen + b.textLen) * 1.25 + 60) continue;
+            if (inExcludedZone(common, vw, vh)) continue;
+            candidates.splice(j, 1);
+            candidates.splice(i, 1);
+            candidates.push({ el: common, rect: cr,
+              seedRects: [...a.seedRects, ...b.seedRects],
+              textLen: textOf(common).length });
+            merged = true;
+            break outer;
+          }
+        }
+      }
+      const result = new Map();
+      candidates.forEach((cand) => result.set(cand.el, cand));
+      return result;
+    };
+
     const scanRoot = (root) => {
       const view = root.doc.defaultView || window;
       const vw = view.innerWidth || window.innerWidth || 1000;
@@ -754,13 +943,67 @@ const INSTALLER_JS: &str = r#"(() => {
           (cand.rectWidth > cand.vw * 0.9 || cand.area > inner.area * 1.6));
         if (!superseded) bubbleSet.add(cand.el);
       }
+      // Gabung jalur text-first: pembungkus teks pesan ditandai walau
+      // background-nya transparan. Bila bubble jalur lama sudah menandai
+      // ancestor-nya, teks tidak ditandai dobel; bila tanda lama ada di
+      // dalam pembungkus teks (pill kecil), pembungkus teks yang menang.
+      const textChosen = new Set();
+      try {
+        const textMap = textFirstCandidates(bubbleEls, vw, vh, gcs);
+        textMap.forEach((cand, el) => {
+          let insideOld = false;
+          let oldAncestor = null;
+          bubbleSet.forEach((chosen) => {
+            if (chosen !== el && chosen.contains(el)) {
+              insideOld = true;
+              oldAncestor = chosen;
+            }
+          });
+          // chosen === el (atau ancestor yang scan sebelumnya ditandai
+          // text-first) berarti gaya kita sendiri membuatnya lolos
+          // jalur lama; klasifikasinya harus tetap text-first, bukan
+          // gugur dan kehilangan radius/padding di scan berikutnya.
+          if (insideOld) {
+            if (oldAncestor && oldAncestor.__maamTextFirst &&
+                !textChosen.has(oldAncestor)) {
+              textChosen.add(oldAncestor);
+              if (diagStats) diagStats.textMarked += 1;
+            }
+            return;
+          }
+          [...bubbleSet].forEach((chosen) => {
+            if (el.contains(chosen)) bubbleSet.delete(chosen);
+          });
+          const rect = el.getBoundingClientRect();
+          const insetL = Math.min(...cand.seedRects.map((r) => r.left - rect.left));
+          const insetR = Math.min(...cand.seedRects.map((r) => rect.right - r.right));
+          const insetT = Math.min(...cand.seedRects.map((r) => r.top - rect.top));
+          const insetB = Math.min(...cand.seedRects.map((r) => rect.bottom - r.bottom));
+          el.__maamTextFirst = true;
+          // Lengket selama ter-mark: padding yang kita pasang sendiri
+          // tidak boleh membuat scan berikutnya mencabutnya (osilasi).
+          el.__maamTextPad = !!el.__maamTextPad ||
+            insetL < 10 || insetR < 10 || insetT < 6 || insetB < 6;
+          el.__maamVisualClip = '';
+          el.__maamPseudoBg = false;
+          bubbleSet.add(el);
+          textChosen.add(el);
+          if (diagStats) diagStats.textMarked += 1;
+        });
+      } catch (e) { if (diagStats) diagStats.errors += 1; }
+      bubbleSet.forEach((el) => {
+        if (!textChosen.has(el)) {
+          delete el.__maamTextFirst;
+          delete el.__maamTextPad;
+        }
+      });
       if (diagStats) {
         diagStats.marked += bubbleSet.size;
-        bubbleCandidates.forEach((cand) => {
-          if (bubbleSet.has(cand.el) && diagStats.markedWidths.length < 4) {
-            diagStats.markedWidths.push(Math.round(cand.visualWidth));
-          }
-        });
+        [...bubbleSet]
+          .map((el) => Math.round(el.getBoundingClientRect().width))
+          .sort((a, b) => b - a)
+          .slice(0, 4)
+          .forEach((w) => diagStats.markedWidths.push(w));
       }
 
       // Terapkan tanda bubble segera, sebelum scan backdrop: kegagalan di
@@ -771,6 +1014,7 @@ const INSTALLER_JS: &str = r#"(() => {
           el.removeAttribute(BUBBLE_ATTR);
           el.removeAttribute(PSEUDO_ATTR);
           el.removeAttribute(CLIP_ATTR);
+          el.removeAttribute(TEXT_ATTR);
         }
       });
       bubbleSet.forEach((el) => {
@@ -779,12 +1023,14 @@ const INSTALLER_JS: &str = r#"(() => {
         else el.removeAttribute(PSEUDO_ATTR);
         if (el.__maamVisualClip) el.setAttribute(CLIP_ATTR, '1');
         else el.removeAttribute(CLIP_ATTR);
+        if (el.__maamTextFirst) el.setAttribute(TEXT_ATTR, '1');
+        else el.removeAttribute(TEXT_ATTR);
         applyInlineBubble(el);
       });
 
-      // Sensus diag3: elemen teks panjang terkecil (isi pesan) + ancestor
-      // menarik terdekatnya. Bubble asli tidak masuk kolam opak-radius
-      // di diag2, jadi overlay harus menyebut elemennya langsung.
+      // Sensus diag4: elemen teks panjang terkecil (isi pesan) + ancestor
+      // menarik terdekatnya, untuk memverifikasi pembungkus teksnya
+      // sekarang ter-mark jalur text-first.
       if (diagStats) {
         try {
           const describe = (node) => {
@@ -814,7 +1060,8 @@ const INSTALLER_JS: &str = r#"(() => {
             // Popup/dialog/composer bukan isi pesan; sensus jangan
             // tercemar elemen itu (bubble tidak hidup di dalamnya).
             if (el.closest('[role="dialog"], [aria-modal="true"],' +
-                ' [role="menu"], [role="listbox"]')) continue;
+                ' [role="menu"], [role="listbox"], form,' +
+                ' [contenteditable="true"]')) continue;
             if (el.querySelector('input, textarea, [contenteditable="true"]')) continue;
             const text = (el.textContent || '').trim();
             if (text.length < 60) continue;
@@ -942,7 +1189,7 @@ const INSTALLER_JS: &str = r#"(() => {
       const text =
         'MAAM-' + DIAG_VERSION + ' ' + cfg.id + '\n' +
         'scan ' + diagStats.scanned + ' · mark ' + diagStats.marked +
-        ' · root ' + diagStats.roots + '\n' +
+        ' (text ' + diagStats.textMarked + ') · root ' + diagStats.roots + '\n' +
         'shadow ' + diagStats.shadow + ' · iframe ' +
         diagStats.iframeSame + '/' + diagStats.iframeCross + ' (sama/cross)\n' +
         'opak-radius ditolak ' + diagStats.opaqueRoundedRejected +
@@ -1097,7 +1344,8 @@ mod tests {
     assert!(js.contains("__maamInlineBg"));
     // Overlay diagnostik sementara harus ada di build ini.
     assert!(js.contains("MAAM-"));
-    assert!(js.contains("diag3"));
+    assert!(js.contains("diag4"));
+    assert!(js.contains("data-maam-chat-bubble-text"));
     assert!(js.contains("census"));
     assert!(js.contains("__maam_diag"));
   }
