@@ -232,22 +232,56 @@ const INSTALLER_JS: &str = r#"(() => {
     };
 
     // Bubble pesan: kotak membulat berisi teks, lebar sebagian layar.
-    // Sengaja konservatif: dialog, composer, pop-up opsi (ada tombol),
-    // header/nav/footer, dan elemen interaktif tidak pernah ditandai.
+    // Bubble asli Muse hampir selalu mengandung tombol aksi kecil, tautan,
+    // atau lampiran media, jadi keberadaan button/a TIDAK boleh menggugurkan
+    // kandidat (itu sebabnya gaya Varian D tidak pernah kena di app asli:
+    // bubble user tetap biru, bubble assistant tetap abu gelap). Yang tetap
+    // tidak pernah ditandai: dialog, composer, pop-up opsi/menu,
+    // header/nav/footer/aside, dan elemen berisi kontrol form.
     const isBubbleLike = (el, rect, cs, vw, vh) => {
-      if (rect.width < 64 || rect.width > vw * 0.88) return false;
-      if (rect.height < 28 || rect.height > vh * 0.75) return false;
-      if (rect.top < 40) return false;
+      if (rect.width < 48 || rect.width > vw * 0.92) return false;
+      if (rect.height < 24 || rect.height > vh * 0.8) return false;
+      // Bubble yang sebagian tergeser ke bawah header tetap bubble;
+      // yang gugur hanya yang seluruhnya di zona header.
+      if (rect.bottom < 48) return false;
+      // Bubble asli opak (biru/abu bawaan Muse). Bubble transparan hanya
+      // diterima bila polos tanpa kontrol: itu kasus bubble yang hilang
+      // setelah tab dibuka lagi, sedangkan kontainer transparan berisi
+      // tombol biasanya item daftar/kartu, bukan bubble.
+      const opaque = isOpaqueBg(cs) || el.hasAttribute(BUBBLE_ATTR);
       const radius = parseFloat(cs.borderTopLeftRadius || '0');
-      if (!Number.isFinite(radius) || radius < 10) return false;
-      const pad = parseFloat(cs.paddingTop || '0');
-      if (!Number.isFinite(pad) || pad < 4) return false;
+      if (!Number.isFinite(radius) || radius < (opaque ? 8 : 10)) return false;
+      // Padding sering ada di elemen anak pembungkus teks, bukan di kotak
+      // ber-radius-nya; bubble opak ber-radius tidak perlu syarat padding.
+      let padOk = opaque || parseFloat(cs.paddingTop || '0') >= 4;
+      if (!padOk) {
+        for (let i = 0; i < el.children.length && !padOk; i += 1) {
+          padOk = parseFloat(getComputedStyle(el.children[i]).paddingTop || '0') >= 4;
+        }
+      }
+      if (!padOk) return false;
       if (el.closest('header, nav, footer, aside, form, [role="dialog"], [aria-modal="true"],' +
         ' [role="menu"], [role="listbox"], [role="navigation"], [role="banner"]')) return false;
-      if (el.querySelector('button, a, input, textarea, select, [contenteditable="true"],' +
-        ' [role="button"], [role="option"], [role="menuitem"]')) return false;
+      if (el.querySelector('input, textarea, select, [contenteditable="true"],' +
+        ' [role="option"], [role="menuitem"]')) return false;
       const text = (el.innerText || el.textContent || '').trim();
-      return text.length >= 2;
+      if (text.length < 2) return false;
+      const buttons = el.querySelectorAll('button, [role="button"]');
+      if (!opaque && buttons.length > 0) return false;
+      if (buttons.length > 10) return false;
+      // Pop-up opsi: banyak tombol berlabel teks yang mendominasi isi.
+      // Tombol aksi bubble biasanya ikon saja, jadi tidak terhitung.
+      let labelledButtons = 0;
+      let buttonTextLength = 0;
+      buttons.forEach((btn) => {
+        const label = (btn.innerText || btn.textContent || '').trim();
+        if (label.length >= 2) {
+          labelledButtons += 1;
+          buttonTextLength += label.length;
+        }
+      });
+      if (labelledButtons >= 3 && buttonTextLength >= text.length * 0.5) return false;
+      return true;
     };
 
     const scanBackdrops = () => {
@@ -256,8 +290,10 @@ const INSTALLER_JS: &str = r#"(() => {
       const vw = window.innerWidth || 1000;
       const vh = window.innerHeight || 700;
 
-      // 1) Kumpulkan bubble dulu (yang paling dalam menang), supaya scan
-      // backdrop tidak pernah menelanjangi elemen berisi teks pesan.
+      // 1) Kumpulkan bubble dulu (yang paling luar menang, supaya lampiran
+      // media/kartu kecil di dalam bubble tidak merebut tanda dari bubble
+      // induknya), supaya scan backdrop tidak pernah menelanjangi elemen
+      // berisi teks pesan.
       const bubbleCandidates = [];
       const bubbleEls = document.querySelectorAll('div, section, article, li');
       for (let i = 0; i < bubbleEls.length; i += 1) {
@@ -270,14 +306,14 @@ const INSTALLER_JS: &str = r#"(() => {
           bubbleCandidates.push({ el, area: rect.width * rect.height });
         }
       }
-      bubbleCandidates.sort((a, b) => a.area - b.area);
+      bubbleCandidates.sort((a, b) => b.area - a.area);
       const bubbleSet = new Set();
       for (const cand of bubbleCandidates) {
-        let hasBubbleDescendant = false;
+        let insideChosenBubble = false;
         bubbleSet.forEach((chosen) => {
-          if (cand.el.contains(chosen)) hasBubbleDescendant = true;
+          if (chosen.contains(cand.el)) insideChosenBubble = true;
         });
-        if (!hasBubbleDescendant) bubbleSet.add(cand.el);
+        if (!insideChosenBubble) bubbleSet.add(cand.el);
       }
 
       // 2) Backdrop fullscreen/edge-band opak -> transparan, wallpaper
