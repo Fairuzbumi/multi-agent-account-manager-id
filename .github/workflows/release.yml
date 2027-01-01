@@ -138,7 +138,7 @@ jobs:
         run: |
           ok=0
           for attempt in 1 2 3; do
-            if npm run tauri -- android build --debug --apk --ci; then
+           if npm run tauri -- android build --apk --target aarch64 --ci; then
               ok=1
               break
             fi
@@ -148,7 +148,15 @@ jobs:
           if [ "$ok" -ne 1 ]; then
             exit 1
           fi
-          cp src-tauri/gen/android/app/build/outputs/apk/universal/debug/*.apk "$RUNNER_TEMP/account-manager-debug.apk"
+              unsigned_apk=$(ls src-tauri/gen/android/app/build/outputs/apk/universal/release/*-unsigned.apk)
+              keytool -genkeypair -keystore "$RUNNER_TEMP/debug.keystore" \
+               -storepass android -keypass android -alias androiddebugkey \
+               -keyalg RSA -keysize 2048 -validity 10000 \
+               -dname "CN=Android Debug,O=Android,C=US"
+             "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
+               --ks "$RUNNER_TEMP/debug.keystore" --ks-key-alias androiddebugkey \
+               --ks-pass pass:android --key-pass pass:android \
+               --out "$RUNNER_TEMP/account-manager-debug.apk" "$unsigned_apk"
       - name: Build release APK
         if: env.APK_VARIANT == 'release'
         run: |
