@@ -104,13 +104,22 @@ const INSTALLER_JS: &str = r#"(() => {
   const ATTR = 'data-maam-chat-bg';
   const HIDE_ATTR = 'data-maam-chat-hide';
   const BUBBLE_ATTR = 'data-maam-chat-bubble';
+  const PSEUDO_ATTR = 'data-maam-chat-bubble-pseudo';
   const FALLBACK_CLASS = '__maam-chat-theme-fallback';
+  // Atribut diulang untuk menaikkan spesifisitas: CSS Muse yang memakai
+  // !important dengan beberapa class tidak boleh mengalahkan gaya bubble.
+  const BSEL = ('[' + BUBBLE_ATTR + '="1"]').repeat(4);
 
   if (!window.__maamChatThemeInstalled) {
     window.__maamChatThemeInstalled = true;
     let cfg = null;
-    let observer = null;
+    let observers = new Map();
     let scanTimer = null;
+    let safetyTimer = null;
+    // Gaya inline asli bubble yang ditimpa, untuk dipulihkan saat tema mati.
+    const savedInline = new WeakMap();
+    const INLINE_PROPS = ['background', 'background-image', 'color', 'font-weight',
+      'font-family', 'text-shadow', '-webkit-backdrop-filter', 'backdrop-filter', 'box-shadow'];
 
     const isMuseHost = () => {
       const host = (location.hostname || '').toLowerCase();
@@ -156,22 +165,22 @@ const INSTALLER_JS: &str = r#"(() => {
       return 'rgba(' + rgb.map((v) => Math.round(v)).join(', ') + ', 0.78)';
     };
 
-    const ensureStyle = () => {
-      if (!cfg) return;
-      let st = document.getElementById(STYLE_ID);
-      if (!st) {
-        st = document.createElement('style');
-        st.id = STYLE_ID;
-        (document.head || document.documentElement).appendChild(st);
-      }
+    const bubbleFont = '"Segoe UI Rounded", "SF Pro Rounded", ui-rounded,' +
+      ' "Segoe UI", system-ui, sans-serif';
+
+    const themeCss = (isTopDocument) => {
       const bg = wallpaperCss();
-      const css =
-        'html { background-color: rgb(' + cfg.panel + ') !important; }' +
-        'html, body { background-image: ' + bg + ' !important;' +
-        ' background-size: cover !important; background-repeat: no-repeat !important;' +
-        ' background-position: ' + cfg.position + ' !important;' +
-        ' background-attachment: fixed !important; }' +
-        '@media (max-width: 640px) { html, body { background-position: ' + cfg.positionMobile + ' !important; } }' +
+      let css = '';
+      if (isTopDocument) {
+        css +=
+          'html { background-color: rgb(' + cfg.panel + ') !important; }' +
+          'html, body { background-image: ' + bg + ' !important;' +
+          ' background-size: cover !important; background-repeat: no-repeat !important;' +
+          ' background-position: ' + cfg.position + ' !important;' +
+          ' background-attachment: fixed !important; }' +
+          '@media (max-width: 640px) { html, body { background-position: ' + cfg.positionMobile + ' !important; } }';
+      }
+      css +=
         '[' + ATTR + '="1"] { background: transparent !important;' +
         ' background-color: transparent !important; background-image: none !important;' +
         ' box-shadow: none !important; }' +
@@ -180,36 +189,159 @@ const INSTALLER_JS: &str = r#"(() => {
         // mengikuti aksen tema + teks putih semibold rounded. Setelah tab
         // ditutup/dibuka lagi Muse kadang merender bubble transparan di
         // atas wallpaper sinkron, jadi background-nya dipaksa di sini.
-        '[' + BUBBLE_ATTR + '="1"] { background: ' + bubbleBgCss() + ' !important;' +
+        BSEL + ' { background: ' + bubbleBgCss() + ' !important;' +
         ' background-image: none !important;' +
         ' -webkit-backdrop-filter: blur(14px) saturate(1.35) !important;' +
         ' backdrop-filter: blur(14px) saturate(1.35) !important;' +
         ' box-shadow: inset 0 0 0 1px rgba(255,255,255,0.14), 0 4px 24px rgba(0,0,0,0.28) !important; }' +
-        '[' + BUBBLE_ATTR + '="1"],' +
-        ' [' + BUBBLE_ATTR + '="1"] *:not(pre, pre *, code, code *, kbd, kbd *, samp, samp *) {' +
+        // Background bubble yang digambar pseudo-element: matikan, warna
+        // tema dipasang di elemennya sendiri.
+        '[' + PSEUDO_ATTR + '="1"]::before, [' + PSEUDO_ATTR + '="1"]::after {' +
+        ' background: transparent !important; background-image: none !important;' +
+        ' box-shadow: none !important; }' +
+        BSEL + ',' +
+        ' ' + BSEL + ' *:not(pre, pre *, code, code *, kbd, kbd *, samp, samp *) {' +
         ' color: #fff !important; font-weight: 600 !important;' +
-        ' font-family: "Segoe UI Rounded", "SF Pro Rounded", ui-rounded,' +
-        ' "Segoe UI", system-ui, sans-serif !important;' +
+        ' font-family: ' + bubbleFont + ' !important;' +
         ' text-shadow: 0 1px 3px rgba(0,0,0,0.45) !important; }' +
         // Kode di dalam bubble tetap mono + bobot normal (tidak ikut
         // semibold rounded lewat pewarisan dari bubble).
-        '[' + BUBBLE_ATTR + '="1"] pre, [' + BUBBLE_ATTR + '="1"] code,' +
-        ' [' + BUBBLE_ATTR + '="1"] kbd, [' + BUBBLE_ATTR + '="1"] samp,' +
-        ' [' + BUBBLE_ATTR + '="1"] pre *, [' + BUBBLE_ATTR + '="1"] code * {' +
+        BSEL + BSEL + ' pre, ' + BSEL + BSEL + ' code,' +
+        ' ' + BSEL + BSEL + ' kbd, ' + BSEL + BSEL + ' samp,' +
+        ' ' + BSEL + BSEL + ' pre *, ' + BSEL + BSEL + ' code * {' +
         ' font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;' +
         ' font-weight: 400 !important; text-shadow: none !important; }';
+      return css;
+    };
+
+    // Root yang dipindai: dokumen utama, shadow root terbuka, dan dokumen
+    // iframe same-origin. Bubble Muse bisa hidup di salah satu dari itu;
+    // querySelectorAll dokumen utama tidak menembus shadow/iframe, dan itu
+    // membuat bubble tidak pernah terdeteksi walau background tersinkron.
+    const collectRoots = () => {
+      const roots = [{ node: document, doc: document, top: true }];
+      const seen = new Set([document]);
+      const walk = (rootNode, doc) => {
+        let els;
+        try { els = rootNode.querySelectorAll('*'); } catch (e) { return; }
+        els.forEach((el) => {
+          try {
+            if (el.shadowRoot && !seen.has(el.shadowRoot)) {
+              seen.add(el.shadowRoot);
+              roots.push({ node: el.shadowRoot, doc, top: false });
+              walk(el.shadowRoot, doc);
+            }
+            if (el.tagName === 'IFRAME') {
+              if (!el.__maamLoadHooked) {
+                el.__maamLoadHooked = true;
+                el.addEventListener('load', () => scheduleScan());
+              }
+              const frameDoc = el.contentDocument;
+              if (frameDoc && frameDoc.documentElement && !seen.has(frameDoc)) {
+                seen.add(frameDoc);
+                roots.push({ node: frameDoc, doc: frameDoc, top: false });
+                walk(frameDoc, frameDoc);
+              }
+            }
+          } catch (e) { /* iframe cross-origin: lewati */ }
+        });
+      };
+      walk(document, document);
+      return roots;
+    };
+
+    const ensureStyleIn = (root) => {
+      if (!cfg) return;
+      const doc = root.doc;
+      let st = null;
+      try { st = root.node.getElementById ? root.node.getElementById(STYLE_ID) : null; } catch (e) { st = null; }
+      if (!st && root.node.querySelector) {
+        try { st = root.node.querySelector('#' + STYLE_ID); } catch (e) { st = null; }
+      }
+      if (!st) {
+        st = doc.createElement('style');
+        st.id = STYLE_ID;
+        const parent = root.top
+          ? (doc.head || doc.documentElement)
+          : (root.node.head || root.node.documentElement || root.node);
+        if (parent) parent.appendChild(st);
+      }
+      const css = themeCss(root.top);
       // Jangan tulis ulang CSS yang sama: itu memicu MutationObserver
       // dan scan tanpa henti.
       if (st.textContent !== css) st.textContent = css;
     };
 
+    const ensureStyle = () => {
+      if (!cfg) return;
+      collectRoots().forEach((root) => {
+        try { ensureStyleIn(root); } catch (e) { /* root aneh: lanjut */ }
+      });
+    };
+
+    const restoreInline = (el) => {
+      const saved = savedInline.get(el);
+      if (!saved) return;
+      INLINE_PROPS.forEach((prop) => {
+        const prev = saved[prop];
+        if (prev && prev.value) el.style.setProperty(prop, prev.value, prev.priority);
+        else el.style.removeProperty(prop);
+      });
+      savedInline.delete(el);
+      delete el.__maamInlineBg;
+    };
+
+    // Gaya inline !important mengalahkan stylesheet !important Muse
+    // (termasuk inline style Muse sendiri), jadi bubble yang sudah
+    // terdeteksi pasti berubah warna, bukan kalah spesifisitas.
+    const applyInlineBubble = (el) => {
+      // Jangan tulis ulang gaya yang sama: mutasi atribut style memicu
+      // observer dan scan berputar tanpa henti.
+      if (el.__maamInlineBg === bubbleBgCss()) return;
+      el.__maamInlineBg = bubbleBgCss();
+      if (!savedInline.has(el)) {
+        const saved = {};
+        INLINE_PROPS.forEach((prop) => {
+          saved[prop] = {
+            value: el.style.getPropertyValue(prop),
+            priority: el.style.getPropertyPriority(prop),
+          };
+        });
+        savedInline.set(el, saved);
+      }
+      el.style.setProperty('background', bubbleBgCss(), 'important');
+      el.style.setProperty('background-image', 'none', 'important');
+      el.style.setProperty('color', '#fff', 'important');
+      el.style.setProperty('font-weight', '600', 'important');
+      el.style.setProperty('font-family', bubbleFont, 'important');
+      el.style.setProperty('text-shadow', '0 1px 3px rgba(0,0,0,0.45)', 'important');
+      el.style.setProperty('-webkit-backdrop-filter', 'blur(14px) saturate(1.35)', 'important');
+      el.style.setProperty('backdrop-filter', 'blur(14px) saturate(1.35)', 'important');
+      el.style.setProperty('box-shadow',
+        'inset 0 0 0 1px rgba(255,255,255,0.14), 0 4px 24px rgba(0,0,0,0.28)', 'important');
+    };
+
     const clearOverrides = () => {
-      const st = document.getElementById(STYLE_ID);
-      if (st && st.parentNode) st.parentNode.removeChild(st);
+      collectRoots().forEach((root) => {
+        try {
+          const st = root.node.querySelector ? root.node.querySelector('#' + STYLE_ID) : null;
+          if (st && st.parentNode) st.parentNode.removeChild(st);
+          [ATTR, HIDE_ATTR, BUBBLE_ATTR, PSEUDO_ATTR].forEach((attr) => {
+            root.node.querySelectorAll('[' + attr + ']').forEach((el) => {
+              if (attr === BUBBLE_ATTR) restoreInline(el);
+              el.removeAttribute(attr);
+            });
+          });
+          // Installer di dalam iframe same-origin harus ikut mati, kalau
+          // tidak observer-nya memasang tanda lagi setelah dibersihkan.
+          if (!root.top && root.doc.defaultView &&
+              root.doc.defaultView !== window &&
+              root.doc.defaultView.__maamApplyChatTheme) {
+            root.doc.defaultView.__maamApplyChatTheme(null);
+          }
+        } catch (e) { /* lanjut ke root berikutnya */ }
+      });
       document.documentElement.classList.remove(FALLBACK_CLASS);
-      document.querySelectorAll('[' + ATTR + ']').forEach((el) => el.removeAttribute(ATTR));
-      document.querySelectorAll('[' + HIDE_ATTR + ']').forEach((el) => el.removeAttribute(HIDE_ATTR));
-      document.querySelectorAll('[' + BUBBLE_ATTR + ']').forEach((el) => el.removeAttribute(BUBBLE_ATTR));
     };
 
     const isOpaqueBg = (cs) => {
@@ -221,7 +353,7 @@ const INSTALLER_JS: &str = r#"(() => {
         if (m[1] !== undefined) a = m[1].endsWith('%') ? parseFloat(m[1]) / 100 : parseFloat(m[1]);
         return a > 0.12;
       }
-      return /oklch\(/.test(cs.backgroundColor || '');
+      return /(oklch|oklab|lab|lch|color)\(/.test(cs.backgroundColor || '');
     };
 
     const hasDirectText = (el) => {
@@ -231,80 +363,132 @@ const INSTALLER_JS: &str = r#"(() => {
       return false;
     };
 
+    const maxRadius = (cs) => Math.max(
+      parseFloat(cs.borderTopLeftRadius || '0') || 0,
+      parseFloat(cs.borderTopRightRadius || '0') || 0,
+      parseFloat(cs.borderBottomLeftRadius || '0') || 0,
+      parseFloat(cs.borderBottomRightRadius || '0') || 0);
+
+    // Zona eksklusi (header/nav/aside/form) hanya berlaku bila ancestor-nya
+    // memang chrome aplikasi: bar sempit di tepi atau sidebar ramping.
+    // Kalau seluruh area chat dibungkus <aside>/<nav>/<form> sebesar layar,
+    // ancestor itu adalah konten utama yang salah label, bukan chrome, dan
+    // mengecualikannya membuat semua bubble lolos dari deteksi.
+    const inExcludedZone = (el, vw, vh) => {
+      if (el.closest('[role="dialog"], [aria-modal="true"], [role="menu"],' +
+        ' [role="listbox"], [role="menuitem"], [role="option"]')) return true;
+      const zone = el.closest('header, nav, footer, aside, form,' +
+        ' [role="navigation"], [role="banner"], [role="contentinfo"]');
+      if (!zone) return false;
+      const r = zone.getBoundingClientRect();
+      const chromeSized = r.width <= vw * 0.42 || r.height <= vh * 0.28;
+      return chromeSized;
+    };
+
     // Bubble pesan: kotak membulat berisi teks, lebar sebagian layar.
     // Bubble asli Muse hampir selalu mengandung tombol aksi kecil, tautan,
     // atau lampiran media, jadi keberadaan button/a TIDAK boleh menggugurkan
-    // kandidat (itu sebabnya gaya Varian D tidak pernah kena di app asli:
-    // bubble user tetap biru, bubble assistant tetap abu gelap). Yang tetap
-    // tidak pernah ditandai: dialog, composer, pop-up opsi/menu,
-    // header/nav/footer/aside, dan elemen berisi kontrol form.
-    const isBubbleLike = (el, rect, cs, vw, vh) => {
-      if (rect.width < 48 || rect.width > vw * 0.92) return false;
-      if (rect.height < 24 || rect.height > vh * 0.8) return false;
+    // kandidat. Yang tetap tidak pernah ditandai: dialog, composer,
+    // pop-up opsi/menu, chrome header/nav/sidebar, dan elemen berisi
+    // kontrol form.
+    const isBubbleLike = (el, rect, cs, vw, vh, gcs) => {
+      if (rect.width < 48 || rect.width > vw * 0.97) return false;
+      if (rect.height < 24 || rect.height > vh * 2) return false;
       // Bubble yang sebagian tergeser ke bawah header tetap bubble;
       // yang gugur hanya yang seluruhnya di zona header.
       if (rect.bottom < 48) return false;
-      // Bubble asli opak (biru/abu bawaan Muse). Bubble transparan hanya
-      // diterima bila polos tanpa kontrol: itu kasus bubble yang hilang
-      // setelah tab dibuka lagi, sedangkan kontainer transparan berisi
-      // tombol biasanya item daftar/kartu, bukan bubble.
-      const opaque = isOpaqueBg(cs) || el.hasAttribute(BUBBLE_ATTR);
-      const radius = parseFloat(cs.borderTopLeftRadius || '0');
-      if (!Number.isFinite(radius) || radius < (opaque ? 8 : 10)) return false;
+      // Background bisa digambar pseudo-element ::before/::after sementara
+      // elemennya sendiri transparan.
+      let opaque = isOpaqueBg(cs) || el.hasAttribute(BUBBLE_ATTR);
+      let radius = maxRadius(cs);
+      let pseudoBg = false;
+      if (!opaque || radius < 6) {
+        for (const pseudo of ['::before', '::after']) {
+          const pcs = gcs(el, pseudo);
+          if (pcs && isOpaqueBg(pcs)) {
+            pseudoBg = true;
+            opaque = true;
+            radius = Math.max(radius, maxRadius(pcs));
+            break;
+          }
+        }
+      }
+      if (!Number.isFinite(radius) || radius < (opaque ? 6 : 10)) return false;
       // Padding sering ada di elemen anak pembungkus teks, bukan di kotak
       // ber-radius-nya; bubble opak ber-radius tidak perlu syarat padding.
       let padOk = opaque || parseFloat(cs.paddingTop || '0') >= 4;
       if (!padOk) {
         for (let i = 0; i < el.children.length && !padOk; i += 1) {
-          padOk = parseFloat(getComputedStyle(el.children[i]).paddingTop || '0') >= 4;
+          padOk = parseFloat(gcs(el.children[i]).paddingTop || '0') >= 4;
         }
       }
       if (!padOk) return false;
-      if (el.closest('header, nav, footer, aside, form, [role="dialog"], [aria-modal="true"],' +
-        ' [role="menu"], [role="listbox"], [role="navigation"], [role="banner"]')) return false;
+      if (inExcludedZone(el, vw, vh)) return false;
       if (el.querySelector('input, textarea, select, [contenteditable="true"],' +
         ' [role="option"], [role="menuitem"]')) return false;
-      const text = (el.innerText || el.textContent || '').trim();
+      const text = (el.textContent || '').trim();
       if (text.length < 2) return false;
       const buttons = el.querySelectorAll('button, [role="button"]');
+      // Bubble transparan hanya diterima bila polos tanpa kontrol: itu
+      // kasus bubble yang hilang setelah tab dibuka lagi, sedangkan
+      // kontainer transparan berisi tombol biasanya item daftar/kartu.
       if (!opaque && buttons.length > 0) return false;
-      if (buttons.length > 10) return false;
-      // Pop-up opsi: banyak tombol berlabel teks yang mendominasi isi.
-      // Tombol aksi bubble biasanya ikon saja, jadi tidak terhitung.
-      let labelledButtons = 0;
-      let buttonTextLength = 0;
+      if (buttons.length > 24) return false;
+      // Pop-up opsi: tombol berlabel teks yang bertumpuk selebar elemen.
+      // Chip saran di dalam bubble biasanya sebaris dan sempit, tombol
+      // aksi bubble biasanya ikon saja; keduanya tidak menggugurkan.
+      let stackedLabelled = 0;
       buttons.forEach((btn) => {
-        const label = (btn.innerText || btn.textContent || '').trim();
-        if (label.length >= 2) {
-          labelledButtons += 1;
-          buttonTextLength += label.length;
-        }
+        const label = (btn.textContent || '').trim();
+        if (label.length < 2) return;
+        const br = btn.getBoundingClientRect();
+        if (br.width >= rect.width * 0.7) stackedLabelled += 1;
       });
-      if (labelledButtons >= 3 && buttonTextLength >= text.length * 0.5) return false;
+      if (stackedLabelled >= 3) return false;
+      el.__maamPseudoBg = pseudoBg;
       return true;
     };
 
-    const scanBackdrops = () => {
-      if (!cfg || !isMuseHost() || !document.body) return;
-      ensureStyle();
-      const vw = window.innerWidth || 1000;
-      const vh = window.innerHeight || 700;
+    // Elemen yang tidak pernah jadi bubble itu sendiri (chip/tombol/link/
+    // media/form), walau bentuknya membulat dan opak.
+    const NON_BUBBLE_TAGS = new Set(['BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA',
+      'LABEL', 'SUMMARY', 'IMG', 'VIDEO', 'CANVAS', 'SVG', 'PATH', 'IFRAME',
+      'SCRIPT', 'STYLE', 'LINK', 'META', 'HEAD', 'HTML', 'BODY', 'BR', 'HR',
+      'OPTION', 'PROGRESS', 'METER', 'AUDIO', 'SOURCE', 'TRACK', 'MAP', 'AREA']);
+
+    const scanRoot = (root) => {
+      const view = root.doc.defaultView || window;
+      const vw = view.innerWidth || window.innerWidth || 1000;
+      const vh = view.innerHeight || window.innerHeight || 700;
+      // getComputedStyle harus milik view pemilik elemen (iframe).
+      const gcs = view.getComputedStyle.bind(view);
+      ensureStyleIn(root);
 
       // 1) Kumpulkan bubble dulu (yang paling luar menang, supaya lampiran
       // media/kartu kecil di dalam bubble tidak merebut tanda dari bubble
       // induknya), supaya scan backdrop tidak pernah menelanjangi elemen
-      // berisi teks pesan.
+      // berisi teks pesan. Semua elemen dipindai, bukan hanya div: bubble
+      // bisa berupa span/p/custom element. Satu elemen aneh yang melempar
+      // error tidak boleh membatalkan seluruh scan.
       const bubbleCandidates = [];
-      const bubbleEls = document.querySelectorAll('div, section, article, li');
+      const bubbleEls = root.node.querySelectorAll('*');
       for (let i = 0; i < bubbleEls.length; i += 1) {
         const el = bubbleEls[i];
-        if (!el || el.nodeType !== 1 || !el.getBoundingClientRect) continue;
-        const rect = el.getBoundingClientRect();
-        if (!rect || rect.width <= 0 || rect.height <= 0) continue;
-        const cs = getComputedStyle(el);
-        if (cs && isBubbleLike(el, rect, cs, vw, vh)) {
-          bubbleCandidates.push({ el, area: rect.width * rect.height });
-        }
+        try {
+          if (!el || el.nodeType !== 1 || NON_BUBBLE_TAGS.has(el.tagName)) continue;
+          const role = el.getAttribute && el.getAttribute('role');
+          if (role === 'button' || role === 'link' || role === 'tab' ||
+              role === 'menuitem' || role === 'option') continue;
+          const rect = el.getBoundingClientRect();
+          if (!rect || rect.width <= 0 || rect.height <= 0) continue;
+          if (rect.width < 48 || rect.width > vw * 0.97) continue;
+          if (rect.height < 24 || rect.height > vh * 2) continue;
+          const cs = gcs(el);
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) continue;
+          if (cs && isBubbleLike(el, rect, cs, vw, vh, gcs)) {
+            bubbleCandidates.push({ el, area: rect.width * rect.height });
+          }
+        } catch (e) { /* elemen aneh: lewati, scan tetap jalan */ }
       }
       bubbleCandidates.sort((a, b) => b.area - a.area);
       const bubbleSet = new Set();
@@ -316,55 +500,105 @@ const INSTALLER_JS: &str = r#"(() => {
         if (!insideChosenBubble) bubbleSet.add(cand.el);
       }
 
+      // Terapkan tanda bubble segera, sebelum scan backdrop: kegagalan di
+      // fase backdrop tidak boleh membatalkan penandaan bubble.
+      root.node.querySelectorAll('[' + BUBBLE_ATTR + ']').forEach((el) => {
+        if (!bubbleSet.has(el)) {
+          restoreInline(el);
+          el.removeAttribute(BUBBLE_ATTR);
+          el.removeAttribute(PSEUDO_ATTR);
+        }
+      });
+      bubbleSet.forEach((el) => {
+        el.setAttribute(BUBBLE_ATTR, '1');
+        if (el.__maamPseudoBg) el.setAttribute(PSEUDO_ATTR, '1');
+        else el.removeAttribute(PSEUDO_ATTR);
+        applyInlineBubble(el);
+      });
+
       // 2) Backdrop fullscreen/edge-band opak -> transparan, wallpaper
       // bawaan Muse -> disembunyikan. Elemen berisi banyak teks pesan
       // (selain kontainer fullscreen utama) tidak disentuh.
       const backdropSet = new Set();
       const hideSet = new Set();
-      const candidates = document.querySelectorAll('div, header, footer, nav, section, aside, main, canvas, img, video');
+      const candidates = root.node.querySelectorAll('div, header, footer, nav, section, aside, main, canvas, img, video');
       for (let i = 0; i < candidates.length; i += 1) {
         const el = candidates[i];
-        if (!el || el.nodeType !== 1) continue;
-        if (bubbleSet.has(el)) continue;
-        if (el.closest('[role="dialog"], [aria-modal="true"]')) continue;
-        const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-        if (!rect || rect.width <= 0 || rect.height <= 0) continue;
-        const isFullScreen = rect.width >= vw * 0.85 && rect.height >= vh * 0.85;
-        const isEdgeBand = rect.width >= vw * 0.72 && rect.height < vh * 0.85 &&
-          (rect.top <= 48 || rect.bottom >= vh - 48);
-        if (!isFullScreen && !isEdgeBand) continue;
-        const tag = el.tagName;
-        const cs = getComputedStyle(el);
-        if (!cs) continue;
-        if (tag === 'CANVAS' || tag === 'IMG' || tag === 'VIDEO') {
-          // Wallpaper bawaan Muse: media fullscreen non-interaktif.
-          const z = parseInt(cs.zIndex || '0', 10);
-          if (isFullScreen && (cs.pointerEvents === 'none' || !Number.isFinite(z) || z <= 1)) {
-            hideSet.add(el);
+        try {
+          if (!el || el.nodeType !== 1) continue;
+          if (bubbleSet.has(el)) continue;
+          if (el.closest('[role="dialog"], [aria-modal="true"]')) continue;
+          const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+          if (!rect || rect.width <= 0 || rect.height <= 0) continue;
+          const isFullScreen = rect.width >= vw * 0.85 && rect.height >= vh * 0.85;
+          const isEdgeBand = rect.width >= vw * 0.72 && rect.height < vh * 0.85 &&
+            (rect.top <= 48 || rect.bottom >= vh - 48);
+          if (!isFullScreen && !isEdgeBand) continue;
+          const tag = el.tagName;
+          const cs = gcs(el);
+          if (!cs) continue;
+          if (tag === 'CANVAS' || tag === 'IMG' || tag === 'VIDEO') {
+            // Wallpaper bawaan Muse: media fullscreen non-interaktif.
+            const z = parseInt(cs.zIndex || '0', 10);
+            if (isFullScreen && (cs.pointerEvents === 'none' || !Number.isFinite(z) || z <= 1)) {
+              hideSet.add(el);
+            }
+            continue;
           }
-          continue;
-        }
-        if (hasDirectText(el)) continue;
-        if (isEdgeBand && !isFullScreen &&
-            (el.innerText || '').trim().length > 120) continue;
-        // Elemen yang sudah ditandai tampak transparan karena tanda itu
-        // sendiri; tanpa pengecualian ini scan berikutnya mencabutnya dan
-        // backdrop berkedip opak/transparan bergantian.
-        if (isOpaqueBg(cs) || el.hasAttribute(ATTR)) backdropSet.add(el);
+          if (hasDirectText(el)) continue;
+          if (isEdgeBand && !isFullScreen &&
+              (el.innerText || '').trim().length > 120) continue;
+          // Elemen yang sudah ditandai tampak transparan karena tanda itu
+          // sendiri; tanpa pengecualian ini scan berikutnya mencabutnya dan
+          // backdrop berkedip opak/transparan bergantian.
+          if (isOpaqueBg(cs) || el.hasAttribute(ATTR)) backdropSet.add(el);
+        } catch (e) { /* lewati elemen ini */ }
       }
 
-      // 3) Terapkan hasil scan dan cabut tanda basi. Node DOM yang didaur
-      // ulang SPA (mis. setelah tab ditutup/dibuka lagi) tidak boleh
-      // mewarisi tanda transparan/sembunyi dari peran lamanya.
+      // 3) Cabut tanda backdrop/sembunyi basi. Node DOM yang didaur ulang
+      // SPA (mis. setelah tab ditutup/dibuka lagi) tidak boleh mewarisi
+      // tanda transparan/sembunyi dari peran lamanya.
       const applySet = (attr, set) => {
-        document.querySelectorAll('[' + attr + ']').forEach((el) => {
+        root.node.querySelectorAll('[' + attr + ']').forEach((el) => {
           if (!set.has(el)) el.removeAttribute(attr);
         });
         set.forEach((el) => el.setAttribute(attr, '1'));
       };
-      applySet(BUBBLE_ATTR, bubbleSet);
       applySet(ATTR, backdropSet);
       applySet(HIDE_ATTR, hideSet);
+    };
+
+    const scanBackdrops = () => {
+      if (!cfg || !isMuseHost() || !document.body) return;
+      const roots = collectRoots();
+      // Observer untuk root yang baru muncul (shadow/iframe), dan cabut
+      // observer root yang sudah hilang dari dokumen.
+      const liveNodes = new Set(roots.map((r) => r.node));
+      observers.forEach((obs, node) => {
+        if (!liveNodes.has(node)) { obs.disconnect(); observers.delete(node); }
+      });
+      roots.forEach((root) => {
+        // Iframe same-origin yang punya installer sendiri: delegasikan
+        // konfigurasi terbaru ke sana (eval live-update hanya mencapai
+        // frame utama), jangan pindai dari sini supaya tidak berebut.
+        const frameView = !root.top && root.doc.defaultView;
+        if (frameView && frameView !== window && frameView.__maamApplyChatTheme) {
+          try { frameView.__maamApplyChatTheme(cfg); } catch (e) { /* abaikan */ }
+          return;
+        }
+        try { scanRoot(root); } catch (e) { /* root lain tetap dipindai */ }
+        const observeTarget = root.top ? document.documentElement : root.node;
+        if (observeTarget && !observers.has(root.node)) {
+          try {
+            const obs = new MutationObserver(scheduleScan);
+            obs.observe(observeTarget, {
+              childList: true, subtree: true, attributes: true,
+              attributeFilter: ['class', 'style', 'hidden'],
+            });
+            observers.set(root.node, obs);
+          } catch (e) { /* root tidak bisa diobserve: safety timer menutup */ }
+        }
+      });
     };
 
     const scheduleScan = () => {
@@ -378,12 +612,18 @@ const INSTALLER_JS: &str = r#"(() => {
       }, 120);
     };
 
+    const onScrollOrResize = () => scheduleScan();
+
     window.__maamApplyChatTheme = (next) => {
       cfg = next || null;
       if (!isMuseHost()) return;
       if (!cfg) {
         if (scanTimer !== null) { clearTimeout(scanTimer); scanTimer = null; }
-        if (observer) { observer.disconnect(); observer = null; }
+        if (safetyTimer !== null) { clearInterval(safetyTimer); safetyTimer = null; }
+        observers.forEach((obs) => obs.disconnect());
+        observers.clear();
+        window.removeEventListener('scroll', onScrollOrResize, true);
+        window.removeEventListener('resize', onScrollOrResize);
         clearOverrides();
         return;
       }
@@ -399,12 +639,15 @@ const INSTALLER_JS: &str = r#"(() => {
       }
       ensureStyle();
       scanBackdrops();
-      if (!observer && document.documentElement) {
-        observer = new MutationObserver(scheduleScan);
-        observer.observe(document.documentElement, {
-          childList: true, subtree: true, attributes: true,
-          attributeFilter: ['class', 'style'],
-        });
+      // Jaring pengaman: daftar virtual yang mendaur ulang node saat
+      // scroll, shadow root/iframe yang muncul belakangan, dan perubahan
+      // gaya lewat CSSOM tidak selalu memicu MutationObserver.
+      window.addEventListener('scroll', onScrollOrResize, true);
+      window.addEventListener('resize', onScrollOrResize);
+      if (safetyTimer === null) {
+        safetyTimer = setInterval(() => {
+          if (cfg && document.visibilityState !== 'hidden') scanBackdrops();
+        }, 2500);
       }
     };
   }
@@ -417,8 +660,7 @@ const INSTALLER_JS: &str = r#"(() => {
   }
   apply();
   window.addEventListener('load', apply);
-})();
-"#;
+})();"#;
 
 #[cfg(test)]
 mod tests {
@@ -433,6 +675,11 @@ mod tests {
     // Bubble pesan harus dipaksa kaca bertema (regresi tab dibuka lagi).
     assert!(js.contains("data-maam-chat-bubble"));
     assert!(js.contains("backdrop-filter"));
+    // Bubble bisa hidup di shadow root/iframe dan kalah spesifisitas:
+    // pemindaian harus menembus root itu dan gaya inline harus dipasang.
+    assert!(js.contains("shadowRoot"));
+    assert!(js.contains("contentDocument"));
+    assert!(js.contains("__maamInlineBg"));
   }
 
   #[test]
